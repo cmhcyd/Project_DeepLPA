@@ -103,12 +103,15 @@ def parse_args():
     # Evaluation/split
     parser.add_argument("--val_ratio", type=float, default=0.5, help="Validation ratio from training set")
     parser.add_argument("--split_seed", type=int, default=42, help="Random split seed")
+    parser.add_argument("--group_branches", type=str, default="", help="Integer event key branches for group-disjoint train/validation split")
     # Other
     parser.add_argument("--mode", type=str, choices=["train", "infer"], default="train")
     parser.add_argument("--ckpt", type=str, default="drn_ckpt.pt")
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--normalize", action="store_true", help="Whether to normalize features")
     parser.add_argument("--plot_metrics", action="store_true", help="Save training metrics plot")
+    parser.add_argument("--plot_train_auc", action="store_true", help="Add optimistic training AUC to training metrics")
+    parser.add_argument("--train_auc_max_samples", type=int, default=100000, help="Maximum fixed training evaluation sample; 0 uses all")
     parser.add_argument("--analyze_feature_importance", action="store_true", help="Analyze feature importance after training")
     parser.add_argument("--fi_samples", type=int, default=1000, help="Number of random samples for feature importance")
     parser.add_argument("--copy_extra_trees", type=str, default="", help="Extra tree names to copy to output, comma-separated, e.g. Tree1,Tree2")
@@ -145,6 +148,8 @@ def get_datasets_and_loaders(args):
 
     train_files = get_files(args.data_dir, "train")
     test_files = get_files(args.data_dir, "infer")
+    if args.mode == "train" and getattr(args, "group_branches", "") and not train_files:
+        raise ValueError("Group split requires non-empty training data")
     
     train_dataset = None
     train_full_loader_for_save = None
@@ -160,13 +165,33 @@ def get_datasets_and_loaders(args):
         if args.task == "classification" and (args.mode == "train" or train_dataset.has_target):
             validate_classification_targets(train_dataset.y, args.num_classes)
         train_indices = np.arange(len(train_dataset))
+        if args.mode == "train" and getattr(args, "group_branches", "") and not len(train_dataset):
+            raise ValueError("Group split requires non-empty training data")
         if args.mode == "train" and len(train_dataset) > 0:
-            val_size = int(args.val_ratio * len(train_dataset))
-            train_size = len(train_dataset) - val_size
-            if not 0 < val_size < len(train_dataset):
-                raise ValueError("--val_ratio must produce non-empty training and validation sets")
+            if getattr(args, "group_branches", ""):
+                if not 0 < args.val_ratio < 1:
+                    raise ValueError("--val_ratio must be between 0 and 1 for group splitting")
+                val_size = train_size = None
+            else:
+                val_size = int(args.val_ratio * len(train_dataset))
+                train_size = len(train_dataset) - val_size
+                if not 0 < val_size < len(train_dataset):
+                    raise ValueError("--val_ratio must produce non-empty training and validation sets")
             
-            if _HAS_SKLEARN:
+            if getattr(args, "group_branches", ""):
+                from utils.group_split import split_event_groups
+                labels = None
+                if args.task == "classification" and train_dataset.has_target:
+                    labels = train_dataset.y.numpy()
+                    labels = np.argmax(labels, axis=1) if labels.ndim > 1 and labels.shape[1] > 1 else labels.flatten()
+                train_indices, val_indices = split_event_groups(
+                    train_files, args.tree_name, args.group_branches,
+                    args.val_ratio, args.split_seed, len(train_dataset), labels=labels,
+                    num_classes=args.num_classes if labels is not None else None,
+                    pos_class=args.pos_class if labels is not None else 0)
+                train_subset = Subset(train_dataset, train_indices)
+                val_subset = Subset(train_dataset, val_indices)
+            elif _HAS_SKLEARN:
                 if args.task == "classification" and train_dataset.has_target:
                     labels = train_dataset.y
                     if labels.ndim > 1 and labels.shape[1] > 1:
@@ -656,9 +681,21 @@ def save_predictions_for_loader(model, loader, args, device, task, tag: str, for
                 save_merged_root(output_root=out_root, **save_kwargs)
                 print(f"[INFO] Saved {output_tag} predictions to {out_root}")
 
+def make_train_auc_loader(train_loader, max_samples, seed, batch_size, num_workers):
+    if max_samples < 0:
+        raise ValueError("--train_auc_max_samples must be non-negative")
+    size = len(train_loader.dataset)
+    limit = max_samples or size
+    selected = np.random.RandomState(seed).permutation(size)[:min(size, limit)]
+    return DataLoader(Subset(train_loader.dataset, selected.tolist()), batch_size=batch_size,
+                      shuffle=False, num_workers=num_workers, pin_memory=True)
+
+
 def main():
     print("DEBUG:0")
     args = parse_args()
+    if args.train_auc_max_samples < 0:
+        raise ValueError("--train_auc_max_samples must be non-negative")
     if args.hpo and args.mode != "train":
         raise ValueError("--hpo requires --mode train")
     if args.task == "regression" and not args.hpo and args.early_stop_metric != "loss":
@@ -756,7 +793,6 @@ def main():
 
     if args.mode == "infer":
         model.load_state_dict(torch.load(args.ckpt, map_location=device))
-        enable_train_hook(model)
         model.eval()
         check_model_eval_state(model, note="after loading ckpt")
         loader = test_loader if test_loader is not None else val_loader
@@ -885,6 +921,12 @@ def main():
         os.makedirs(os.path.dirname(os.path.abspath(args.ckpt)), exist_ok=True)
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
+        train_auc_loader = None
+        if args.plot_metrics and args.plot_train_auc and args.task == "classification" and train_loader is not None:
+            train_auc_loader = make_train_auc_loader(train_loader, args.train_auc_max_samples,
+                                                    args.split_seed, args.batch_size, args.num_workers)
+        train_aucs = []
+        best_epoch = None
         train_losses = []
         val_losses = []
         val_aucs = []
@@ -905,6 +947,14 @@ def main():
             epoch_start = time.time()
             tr_loss, tr_acc = train_one_epoch(model, train_loader, optimizer, criterion, device, args.task)
             train_losses.append(tr_loss)
+            if train_auc_loader is not None:
+                was_training = model.training
+                try:
+                    train_metrics = evaluate(model, train_auc_loader, criterion, device,
+                                             args.task, args.pos_class, args.threshold)
+                    train_aucs.append(train_metrics["auc"] if train_metrics["auc"] is not None else float("nan"))
+                finally:
+                    model.train(was_training)
 
             if val_loader is not None and len(val_loader.dataset) > 0:
                 metrics = evaluate(model, val_loader, criterion, device, args.task, args.pos_class, args.threshold)
@@ -952,6 +1002,7 @@ def main():
                 if args.task == "classification" and np.isfinite(val_aucs[-1]):
                     best_auc = max(best_auc, val_aucs[-1])
                 torch.save(model.state_dict(), args.ckpt)
+                best_epoch = epoch
                 early_stop_counter = 0
             else:
                 early_stop_counter += 1
@@ -960,59 +1011,49 @@ def main():
                     break
 
         print("Training finished, best weights saved to:", args.ckpt)
+        val_roc = train_roc = threshold_point = None
+        y_true = y_score = None
+        if (args.plot_metrics or args.plot_roc) and val_loader is not None and args.task == "classification" and best_epoch is not None:
+            from sklearn.metrics import roc_curve, auc
+            model.load_state_dict(torch.load(args.ckpt, map_location=device))
+            y_true, _, y_score, _ = collect_predictions_from_loader(model, val_loader, device, "classification")
+            if y_true is not None and y_score is not None:
+                y_true = np.argmax(y_true, axis=1) if y_true.ndim == 2 and y_true.shape[1] > 1 else y_true.reshape(-1)
+
+                def make_roc(labels, scores):
+                    binary = (labels == args.pos_class).astype(int)
+                    score = scores[:, args.pos_class]
+                    valid = np.isfinite(score)
+                    if np.unique(binary[valid]).size < 2:
+                        return None, None
+                    fpr, tpr, _ = roc_curve(binary[valid], score[valid])
+                    selected = score[valid] >= args.threshold
+                    truth = binary[valid].astype(bool)
+                    point = (float(selected[~truth].mean()), float(selected[truth].mean()))
+                    return (fpr, tpr, float(auc(fpr, tpr))), point
+
+                val_roc, threshold_point = make_roc(y_true, y_score)
+                if train_auc_loader is not None:
+                    train_y, _, train_score, _ = collect_predictions_from_loader(model, train_auc_loader, device, "classification")
+                    if train_y is not None and train_score is not None:
+                        train_y = np.argmax(train_y, axis=1) if train_y.ndim == 2 and train_y.shape[1] > 1 else train_y.reshape(-1)
+                        train_roc, _ = make_roc(train_y, train_score)
+
         if args.plot_metrics:
             out_dir_for_plots = _save_pred_to_outdir(args.save_pred)
             plot_training_metrics(
                 train_losses, val_losses, val_aucs,
                 signal_efficiencies, background_rejections, background_acceptances, background_ratio,
-                out_dir=out_dir_for_plots
+                out_dir=out_dir_for_plots, train_aucs=train_aucs if train_auc_loader is not None else None,
+                val_roc=val_roc, train_roc=train_roc, best_epoch=best_epoch, threshold_point=threshold_point
             )
-            if out_dir_for_plots:
-                print(f"Saved training curves to {out_dir_for_plots}/training_metrics.png")
-            else:
-                print("Saved training curves: training_metrics.png")
+            print(f"Saved training metrics PNG and PDF to {out_dir_for_plots or '.'}")
 
-        if args.plot_roc and val_loader is not None and args.task == "classification":
-            if os.path.exists(args.ckpt):
-                model.load_state_dict(torch.load(args.ckpt, map_location=device))
-            model.eval()
-            y_true_all = []
-            y_score_all = []
-            with torch.no_grad():
-                for batch in val_loader:
-                    if isinstance(batch, (list, tuple)) and len(batch) >= 2:
-                        x, y = batch[0], batch[1]
-                    else:
-                        continue
-                    x = move_input_to_device(x, device)
-                    y = y.to(device)
-                    logits = model(x)
-                    probs = torch.softmax(logits, dim=-1)
-                    
-                    if y.ndim == 2 and y.size(-1) == 1:
-                        y_idx = y.view(-1)
-                    elif y.ndim == 1:
-                        y_idx = y
-                    else:
-                        y_idx = y.argmax(dim=-1)
-                    
-                    y_true_all.extend(y_idx.cpu().numpy().tolist())
-                    y_score_all.append(probs.cpu().numpy())
-            
-            y_true = np.array(y_true_all)
-            y_score = np.concatenate(y_score_all, axis=0)
-            
+        if args.plot_roc and y_true is not None and y_score is not None:
             out_dir_for_plots = _save_pred_to_outdir(args.save_pred) or "."
-            
-            # For multiclass, use appropriate class names if desired
-            class_names = None
-            if args.num_classes > 2:
-                # You can customize class names here based on your data
-                # For your case with 3 classes: is_sig, is_bkg, is_bkg_second
-                class_names = ['Signal', 'Background1', 'Background2']
-            
-            plot_roc_and_distribution(y_true, y_score, out_dir=out_dir_for_plots, 
-                                    prefix="best_", class_names=class_names)
+            class_names = ['Signal', 'Background1', 'Background2'] if args.num_classes == 3 else None
+            plot_roc_and_distribution(y_true, y_score, out_dir=out_dir_for_plots,
+                                      prefix="best_", class_names=class_names)
             print("[INFO] ROC and score distribution plots generated for best epoch.")
 
         if args.analyze_feature_importance and val_loader is not None:

@@ -1,0 +1,1 @@
+{"strategy": "masked_pretrain", "strategy_args": {"mask_ratio": 0.25}}

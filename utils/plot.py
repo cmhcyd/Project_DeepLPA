@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.stats import ks_2samp
 from pathlib import Path
+from matplotlib.ticker import MaxNLocator
 
 def plot_custom_feature(feature_name, y_true, y_pred, df, train_mask):
     try:
@@ -83,48 +84,91 @@ def plot_custom_feature(feature_name, y_true, y_pred, df, train_mask):
     except Exception as e:
         print(f"Feature {feature_name} decomposition failed: {str(e)}")
 
-def plot_training_metrics(train_losses, val_losses, val_aucs, signal_efficiencies, background_rejections, background_acceptances, background_ratio, out_dir: str = None):
-    plt.figure(figsize=(15, 12))
-    plt.subplot(2, 2, 1)
-    plt.plot(train_losses, label='Training Loss')
-    plt.plot(val_losses, label='Validation Loss')
-    plt.title('Loss Curves')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.legend()
-    plt.subplot(2, 2, 2)
-    plt.plot(val_aucs, label='AUC')
-    plt.title('Validation AUC')
-    plt.xlabel('Epoch')
-    plt.ylabel('AUC')
-    plt.legend()
-    plt.subplot(2, 2, 3)
-    plt.plot(signal_efficiencies, label='Signal Efficiency')
-    plt.plot(background_rejections, label='Background Rejection')
-    plt.plot(background_ratio, label='Background Ratio')
-    plt.title('Efficiency Metrics')
-    plt.xlabel('Epoch')
-    plt.ylabel('Rate')
-    plt.legend()
-    plt.subplot(2, 2, 4)
-    plt.plot(background_acceptances, label='Background Acceptance')
-    plt.title('Background Acceptance Rate')
-    plt.xlabel('Epoch')
-    plt.ylabel('Rate')
-    plt.legend()
-    plt.tight_layout()
-    try:
-        if out_dir:
-            outp = Path(out_dir)
-            if outp.suffix:
-                outp = outp.parent
-            outp.mkdir(parents=True, exist_ok=True)
-            out_path = outp / "training_metrics.png"
+def plot_training_metrics(train_losses, val_losses, val_aucs, signal_efficiencies,
+                          background_rejections, background_acceptances, background_ratio,
+                          out_dir=None, *, train_aucs=None, val_roc=None, train_roc=None,
+                          best_epoch=None, threshold_point=None):
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9), constrained_layout=True)
+    blue, orange, green = "#4C72B0", "#DD845A", "#55A868"
+
+    def series(ax, values, label, color, smooth=False):
+        if values is None:
+            return
+        values = np.asarray(values, dtype=float).reshape(-1)
+        if not len(values) or not np.isfinite(values).any():
+            return
+        values = np.where(np.isfinite(values), values, np.nan)
+        x = np.arange(1, len(values) + 1)
+        if smooth:
+            ax.plot(x, values, color=color, linewidth=1, alpha=0.35)
+            ema = np.full(len(values), np.nan)
+            previous = np.nan
+            for i, value in enumerate(values):
+                if not np.isfinite(value):
+                    previous = np.nan
+                else:
+                    previous = value if not np.isfinite(previous) else 0.3 * value + 0.7 * previous
+                    ema[i] = previous
+            ax.plot(x, ema, color=color, linewidth=1.8, label=label)
         else:
-            out_path = Path("training_metrics.png")
-        plt.savefig(str(out_path), dpi=300)
+            ax.plot(x, values, color=color, linewidth=1.6, label=label)
+
+    series(axes[0, 0], train_losses, "Training loss", blue, True)
+    series(axes[0, 0], val_losses, "Validation loss", orange, True)
+    series(axes[0, 1], val_aucs, "Validation AUC", orange)
+    series(axes[0, 1], train_aucs, "Training AUC (optimistic)", blue)
+    series(axes[1, 0], signal_efficiencies, "Signal efficiency", blue)
+    series(axes[1, 0], background_rejections, "Background rejection", orange)
+    if background_ratio is not None:
+        series(axes[1, 0], 1 - np.asarray(background_ratio, dtype=float), "Signal purity", green)
+    for ax in (axes[0, 0], axes[0, 1], axes[1, 0]):
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=6, integer=True, min_n_ticks=1))
+        if best_epoch is not None and np.isfinite(best_epoch) and best_epoch > 0:
+            ax.axvline(best_epoch, color="0.35", linestyle="--", linewidth=1)
+    if best_epoch is not None and np.isfinite(best_epoch) and best_epoch > 0:
+        axes[0, 0].annotate(f"Best epoch {int(best_epoch)}", (best_epoch, 0.98),
+                            xycoords=("data", "axes fraction"), xytext=(4, -4),
+                            textcoords="offset points", va="top", fontsize=9)
+    ax = axes[1, 1]
+    ax.plot([0, 1], [0, 1], "--", color="0.6", linewidth=1, label="Chance")
+    for roc, label, color, style in ((val_roc, "Validation ROC", orange, "-"),
+                                     (train_roc, "Training ROC (optimistic)", blue, "--")):
+        if roc is not None:
+            fpr, tpr, auc = roc
+            fpr = np.asarray(fpr, dtype=float).reshape(-1)
+            tpr = np.asarray(tpr, dtype=float).reshape(-1)
+            if fpr.shape != tpr.shape:
+                raise ValueError("ROC coordinates must have matching lengths")
+            valid = np.isfinite(fpr) & np.isfinite(tpr)
+            if valid.any():
+                ax.plot(np.where(valid, fpr, np.nan), np.where(valid, tpr, np.nan),
+                        color=color, linestyle=style, linewidth=2,
+                        label=f"{label} (AUC = {auc:.3f})")
+    if threshold_point is not None:
+        point = np.asarray(threshold_point, dtype=float)
+        if point.shape == (2,) and np.isfinite(point).all():
+            ax.scatter(*point, color=orange, s=36, zorder=4, clip_on=False, label="locked threshold")
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    for ax, title, xlabel, ylabel in zip(axes.flat,
+            ("Loss", "AUC vs epoch", "Efficiency vs epoch", "ROC curve"),
+            ("Epoch", "Epoch", "Epoch", "Background acceptance"),
+            ("Loss", "AUC", "Rate", "Signal efficiency")):
+        ax.set_title(title, fontsize=11, fontweight="normal")
+        ax.set_xlabel(xlabel, fontsize=10); ax.set_ylabel(ylabel, fontsize=10)
+        ax.tick_params(labelsize=9); ax.grid(alpha=0.25, linestyle=":")
+        ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(frameon=False, fontsize=9)
+    outp = Path(out_dir) if out_dir else Path(".")
+    if out_dir and outp.suffix:
+        outp = outp.parent
+    outp.mkdir(parents=True, exist_ok=True)
+    try:
+        fig.savefig(outp / "training_metrics.png", dpi=300)
+        fig.savefig(outp / "training_metrics.pdf")
     finally:
-        plt.close()
+        plt.close(fig)
 
 def plot_roc_curve(y_true, y_score, out_path=None, title="ROC Curve", pos_label=1):
     from sklearn.metrics import roc_curve, auc
@@ -181,7 +225,7 @@ def plot_multiclass_score_distribution(y_true, y_score, out_path=None, title="Sc
     Plot score distribution for multiclass classification.
     For each class, plot the distribution of its predicted probability,
     grouped by the true class (all classes shown in the same subplot).
-    
+
     Parameters
     ----------
     y_true : array-like
@@ -199,63 +243,63 @@ def plot_multiclass_score_distribution(y_true, y_score, out_path=None, title="Sc
     """
     import matplotlib.pyplot as plt
     import numpy as np
-    
+
     y_score = np.asarray(y_score)
     y_true = np.asarray(y_true).flatten()
-    
+
     if y_score.ndim == 1:
         # Binary classification case
         plot_score_distribution(y_true, y_score, out_path, title, bins)
         return
-    
+
     n_classes = y_score.shape[1]
     unique_classes = np.unique(y_true)
     # If some classes missing in y_true, still keep all n_classes
-    
+
     if class_names is None:
         class_names = [f'Class {i}' for i in range(n_classes)]
     elif len(class_names) < n_classes:
         class_names = [f'Class {i}' for i in range(n_classes)]
-    
+
     # Determine subplot grid
     n_cols = min(3, n_classes)
     n_rows = (n_classes + n_cols - 1) // n_cols
-    
+
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(6*n_cols, 5*n_rows))
     if n_classes == 1:
         axes = [axes]
     else:
         axes = axes.flatten()
-    
+
     # Use a color map for true classes
     cmap = plt.cm.tab10(np.linspace(0, 1, n_classes))
-    
+
     for i in range(n_classes):
         ax = axes[i]
         scores = y_score[:, i]  # predicted probability for class i
-        
+
         # For each true class, plot its score distribution
         for k in range(n_classes):
             mask = (y_true == k)
             if np.sum(mask) == 0:
                 continue
-            ax.hist(scores[mask], bins=bins, alpha=0.5, 
+            ax.hist(scores[mask], bins=bins, alpha=0.5,
                     label=f'{class_names[k]} (N={np.sum(mask)})',
                     color=cmap[k], density=True)
-        
+
         ax.set_xlabel(f'Predicted Probability for {class_names[i]}')
         ax.set_ylabel('Density')
         ax.set_title(f'Class {i}: {class_names[i]}')
         ax.legend()
         ax.grid(True, alpha=0.3)
-    
+
     # Hide empty subplots
     for i in range(n_classes, len(axes)):
         axes[i].axis('off')
-    
+
     plt.suptitle(title, fontsize=14, y=1.02)
     plt.tight_layout()
-    
+
     if out_path:
         plt.savefig(out_path, dpi=300, bbox_inches='tight')
         plt.close()
@@ -270,29 +314,29 @@ def plot_multiclass_roc_curve(y_true, y_score, out_path=None, title="Multiclass 
     from sklearn.metrics import roc_curve, auc
     import matplotlib.pyplot as plt
     import numpy as np
-    
+
     y_score = np.asarray(y_score)
     y_true = np.asarray(y_true).flatten()
-    
+
     n_classes = y_score.shape[1]
-    
+
     if class_names is None:
         class_names = [f'Class {i}' for i in range(n_classes)]
     elif len(class_names) < n_classes:
         class_names = [f'Class {i}' for i in range(n_classes)]
-    
+
     plt.figure(figsize=(10, 8))
-    
+
     colors = plt.cm.tab10(np.linspace(0, 1, n_classes))
-    
+
     for i in range(n_classes):
         y_binary = (y_true == i).astype(int)
         fpr, tpr, _ = roc_curve(y_binary, y_score[:, i])
         roc_auc = auc(fpr, tpr)
-        
-        plt.plot(fpr, tpr, color=colors[i], lw=2, 
+
+        plt.plot(fpr, tpr, color=colors[i], lw=2,
                 label=f'Class {i}: {class_names[i]} (AUC = {roc_auc:.3f})')
-    
+
     plt.plot([0, 1], [0, 1], color='navy', lw=2, linestyle='--')
     plt.xlim([0.0, 1.0])
     plt.ylim([0.0, 1.05])
@@ -301,7 +345,7 @@ def plot_multiclass_roc_curve(y_true, y_score, out_path=None, title="Multiclass 
     plt.title(title)
     plt.legend(loc="lower right")
     plt.grid(True, alpha=0.3)
-    
+
     if out_path:
         plt.savefig(out_path, dpi=300, bbox_inches='tight')
         plt.close()
@@ -317,14 +361,14 @@ def plot_roc_and_distribution(y_true, y_score, out_dir=None, prefix="", pos_labe
         out_dir = "."
     import os
     os.makedirs(out_dir, exist_ok=True)
-    
+
     y_score = np.asarray(y_score)
     y_true = np.asarray(y_true).flatten()
-    
+
     if y_score.ndim == 2 and y_score.shape[1] > 1:
         roc_path = os.path.join(out_dir, f"{prefix}roc_curve_multiclass.png")
         dist_path = os.path.join(out_dir, f"{prefix}score_distribution_multiclass.png")
-        
+
         plot_multiclass_roc_curve(y_true, y_score, roc_path, class_names=class_names)
         plot_multiclass_score_distribution(y_true, y_score, dist_path, class_names=class_names)
     else:

@@ -1,8 +1,8 @@
 python main.py \
-    --data_dir your_file_dir/Project_DeepLF/data_example \
+    --data_dir your_file_dir/Project_DeepLPA/data_example \
     --tree_name TTree1 \
     --scalar_branches example1_mass,example1_chisq,example2_mass,example2_chisq \
-    --array_spec [example_vector1,10],[example_vector2,10],[example_vector3,10] \
+    --array_spec '[example_vector1,10],[example_vector2,10],[example_vector3,10]' \
     --target_branches is_sig,is_bkg \
     --task classification \
     --num_classes 2 \
@@ -26,4 +26,4 @@ python main.py \
     --pred_prob \
     --store_root \
     --store_root_per_file \
-    --save_pred your_file_dir/Project_DeepLF_release/result_example
+    --save_pred your_file_dir/Project_DeepLPA/result_example
