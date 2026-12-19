@@ -5,8 +5,9 @@ of high-energy physics data stored in the ROOT format.
 
 ## Installation
 
-Use Python 3.9 or newer and a PyTorch build appropriate for your CPU/CUDA
-environment. Install the base dependencies with:
+Use Python 3.11 or newer for the JSON workflows below (their file fingerprints
+use `hashlib.file_digest`). The original training CLI supports Python 3.9+.
+Choose a PyTorch build for your CPU/CUDA environment and install the base dependencies:
 
 ```bash
 python -m pip install -r requirements.txt
@@ -21,6 +22,58 @@ python -m pip install -r requirements-hpo.txt
 Uproot reads/writes ROOT files without requiring a C++ ROOT installation.
 The writer explicitly produces TTrees, including when using Uproot 5.7+.
 Models and losses are selected by their Python class paths and JSON arguments.
+
+## Supervised and CWoLa workflows
+
+Run either CPU demo from the project root without supplying data:
+
+```bash
+python examples/supervised_wp_cpu_demo.py
+python examples/cwola_cpu_demo.py
+```
+
+For your own ROOT files, edit the input paths, branch names and output paths in
+the examples. Use a new run directory and trusted configs and model artifacts.
+
+**Supervised classification.** Start with [selection, audit and DisCo](examples/supervised_config.example.json)
+or [ensembles, working points and weighted diagnostics](examples/supervised_wp.example.json).
+
+```bash
+python main.py --config examples/supervised_wp.example.json
+python -m utils.supervised --run_dir run --files new.root --output scored.root
+```
+
+- Use numeric scalar features, an integer `target` and integer `group_by` keys.
+  Supply `data.validation` or use a random holdout of distinct groups. Only
+  `selection.common` filters all labeled inputs. Other selection and audit rules
+  apply to `data.train` before splitting, not to independent reference or test files.
+- `disco.subset` selects a class, a pooled list of classes, `each` or `all`.
+  The joint penalty uses squared distance correlation. Choose its strength on
+  development data and check each protected distribution separately.
+- `seeds` trains models on the same split. `working_point.efficiency` sets a cut
+  on the mean softmax score for `pos_class` (default 1) using validation positives
+  or optional labeled `working_point.files`. Ties at the cut pass. Use `threshold`
+  instead for a fixed cut. The test set never determines the cut.
+- Replay preserves input order and adds `supervised_score` and `supervised_selected`.
+  It checks the scaler and all model files without needing the training inputs.
+  `utils.supervised.verify_supervised_run(run_dir)` also checks inputs and splits.
+  For weighted diagnostics use event-level keys: weights are summed within each
+  event and bin before squaring. Signed bins do not report a probability efficiency.
+
+**CWoLa.** Configure two disjoint mixture selections and event keys in the
+[CWoLa example](examples/cwola_config.example.json). Keep label-defining and
+protected variables out of the features, including derived dependencies.
+
+```bash
+python -m cwola.cli train --config examples/cwola_config.example.json
+python -m cwola.cli diagnose --run_dir output/run
+python -m cwola.cli infer --run_dir output/run --files new.root --output_root inferred.root
+```
+
+Training rows receive out-of-fold scores. Other rows and external files use the
+fold ensemble (`cwola_fold = -1`). Neither the mixture score nor its optional
+conditional rank is a physical signal probability. Use `ablate` and `compare`
+to study feature dependence and distribution changes.
 
 ## Training
 

@@ -1,0 +1,23 @@
+{
+  "data": {"train": ["training.root"], "test": ["test.root"]},
+  "tree_name": "Events",
+  "features": ["x", "abs_y"],
+  "derived": [{"name": "abs_y", "expr": "abs(y)"}],
+  "target": "label",
+  "group_by": ["period", "event"],
+  "pos_class": 1,
+  "seeds": [7, 11],
+  "split_seed": 23,
+  "working_point": {"efficiency": 0.9},
+  "diagnostics": {
+    "roles": ["test"],
+    "group_by": ["period"],
+    "variable": "mass",
+    "bins": [0, 0.25, 0.5, 0.75, 1],
+    "regions": {"target": "label == 1", "control": "label == 0"},
+    "weight": "weight * scale"
+  },
+  "epochs": 2,
+  "device": "cpu",
+  "run_dir": "run"
+}

@@ -358,3 +358,68 @@ def save_split_root(output_root: str, tree_name: str, dataset,
 
     print(f"[OK] Written per-file ROOT files: {len(written)}")
     return written
+
+
+def save_extra_branches_root(output_path, tree_name, root_files, file_event_counts, extra_branches,
+                             keep_branches_param="ALL", extra_trees=None, per_file=False):
+    from pathlib import Path
+    root_files = list(root_files)
+    counts = list(file_event_counts)
+    if not root_files or len(counts) != len(root_files) or any(type(n) not in (int, np.int64, np.int32) or n < 0 for n in counts):
+        raise ValueError("file event counts must match input files")
+    total = sum(counts)
+    if not isinstance(extra_branches, dict) or not extra_branches:
+        raise ValueError("extra_branches must be nonempty")
+    if any(len(v) != total for v in extra_branches.values()):
+        raise ValueError("extra branch length must match total entries")
+    keep = _parse_keep_branches_param(keep_branches_param)
+    inputs = []
+    fields_ref = None
+    for path, count in zip(root_files, counts):
+        with uproot.open(path) as root:
+            tree = root[tree_name]
+            if tree.num_entries != count:
+                raise ValueError(f"entry count mismatch in {path}")
+            fields = list(tree.keys()) if keep is None else keep
+            missing = set(fields) - set(tree.keys())
+            if missing: raise ValueError(f"missing retained branches in {path}: {sorted(missing)}")
+            if set(fields) & set(extra_branches): raise ValueError("extra branches collide with retained branches")
+            if not per_file and fields_ref is not None and fields != fields_ref:
+                raise ValueError("retained branches differ across input files")
+            fields_ref = fields
+            arr = tree.arrays(fields, library="ak")
+            inputs.append({name: arr[name] for name in fields})
+    target = Path(output_path)
+    if per_file:
+        directory = target.with_suffix("") if target.suffix == ".root" else target
+        outputs = [directory / f"{index:04d}_{Path(path).name}" for index, path in enumerate(root_files)]
+    else:
+        outputs = [target]
+    if len(set(map(str, outputs))) != len(outputs): raise ValueError("output filenames collide")
+    inputs_resolved = {Path(path).resolve() for path in root_files}
+    if any(path.resolve() in inputs_resolved for path in outputs): raise ValueError("output would overwrite input")
+    if any(path.exists() for path in outputs): raise FileExistsError("output already exists")
+    extra_names = _as_list(extra_trees)
+    start = 0
+    for idx, output in enumerate(outputs):
+        if per_file:
+            length = counts[idx]
+            branches = dict(inputs[idx])
+            branches.update({name: np.asarray(values)[start:start + length] for name, values in extra_branches.items()})
+            extra_sources = [root_files[idx]]
+            start += length
+        else:
+            branches = {name: ak.concatenate([item[name] for item in inputs]) for name in fields_ref}
+            branches.update(extra_branches)
+            extra_sources = root_files
+        extras = {}
+        for name in extra_names:
+            if name == tree_name: continue
+            arrays = _concat_tree_across_files(extra_sources, name)
+            if arrays is None: raise ValueError(f"extra tree {name} missing")
+            extras[name] = {field: arrays[field] for field in arrays.fields}
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with uproot.create(output) as root:
+            _write_ttree(root, tree_name, branches)
+            for name, extra in extras.items(): _write_ttree(root, name, extra)
+    return [str(path) for path in outputs] if per_file else str(outputs[0])

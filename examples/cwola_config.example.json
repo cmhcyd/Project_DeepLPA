@@ -1,0 +1,19 @@
+{
+  "data": {"train_files": ["data_a.root", "data_b.root"], "tree_name": "Tree1", "keep_branches": "ALL", "extra_trees": [], "per_file": false},
+  "variables": {"features": {"scalar_branches": ["feat_0"], "array_spec": [["tracks", 2]], "pad_value": 0, "derived": [], "drop_features": [], "missing_sentinels": [], "append_valid_mask": false}, "label_branches": ["mass_a", "mass_b"], "protected_branches": ["mass_a"], "observer_branches": []},
+  "controls": {"shuffle_mixture_labels": false, "ablation_groups": {"without_tracks": ["tracks"]}},
+  "decorrelation": {
+    "disco": {"enabled": false, "lambda": 0.0, "subset": "mixture_0", "max_samples": 512, "protected_branches": null},
+    "reweight": {"enabled": false, "mode": "match_mixture_0", "bins": 10, "max_weight": 10.0, "protected_branches": null}
+  },
+  "calibration": {"enabled": false, "reference_mixture": 0, "bins": 10, "min_bin_count": 20, "protected_branches": null},
+  "diagnostics": {"enabled": true, "bins": 12, "thresholds": [], "retention_quantiles": [0.5, 0.2, 0.1, 0.05], "corr_warn_threshold": 0.2, "regions": {"A": {"expr": "mass_a < 0.5"}, "B": {"expr": "mass_a > 2.5"}}},
+  "selection": {
+    "mixture_1": {"box": {"mass_a": [1.0, 2.0], "mass_b": [1.0, 2.0]}},
+    "mixture_0": {"all": [{"sidebands": {"var": "mass_a", "ranges": [[0.0, 0.5], [2.5, 3.0]]}}, {"window": {"var": "mass_b", "range": [1.0, 2.0]}}]}
+  },
+  "split": {"group_branches": ["run_id", "evt_id"], "n_folds": 2, "seed": 42},
+  "model": {"model_class": "model.MLP.MLP", "model_args": {"hidden_dim": 8, "dropout": 0}},
+  "training": {"epochs": 2, "batch_size": 8, "lr": 0.001, "weight_decay": 0, "sampling": "balanced", "device": "cpu", "seed": 42, "early_stop_patience": 0, "ensemble_mode": "mean_score"},
+  "output": {"run_dir": "output/run", "output_root": "output/predictions.root"}
+}

@@ -1,0 +1,22 @@
+{
+  "data": {"train": ["train.root"]},
+  "tree_name": "Events",
+  "features": ["quality", "momentum"],
+  "target": "label",
+  "pos_class": 1,
+  "group_by": ["source", "event"],
+  "split_seed": 17,
+  "val_ratio": 0.2,
+  "selection": {"train": "quality > 0", "eval_only": "tag == 2", "exclude": "tag < 0"},
+  "audit": {"group_by": ["source", "tag"], "forbid": ["(label == 0) & (tag == 2)"]},
+  "disco": {"protected": ["mass", "energy"], "subset": 1, "lambda": 10, "max_samples": 512},
+  "model_class": "model.MLP.MLP",
+  "model_args": {"hidden_dim": 16},
+  "loss_class": "torch.nn.CrossEntropyLoss",
+  "loss_args": {"weight": [1, 2]},
+  "batch_size": 64,
+  "epochs": 2,
+  "lr": 0.001,
+  "device": "cpu",
+  "run_dir": "supervised_run"
+}

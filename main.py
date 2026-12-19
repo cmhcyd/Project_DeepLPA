@@ -1,4 +1,5 @@
 import argparse
+import sys
 import os
 import numpy as np
 import pandas as pd
@@ -276,7 +277,7 @@ def get_datasets_and_loaders(args):
     
     return train_dataset, train_full_loader_for_save, test_dataset, train_loader, val_loader, test_loader, None, None
 
-def train_one_epoch(model, loader, optimizer, criterion, device, task):
+def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalty=None):
 
     feature_names = None
     try:
@@ -379,6 +380,8 @@ def train_one_epoch(model, loader, optimizer, criterion, device, task):
                     continue
                 
             loss = criterion(logits, y_ce)
+            if penalty is not None:
+                loss = penalty(loss, logits, y_ce, batch[2].to(device))
             
             if torch.isnan(loss) or torch.isinf(loss):
                 print(f"Warning: Batch {batch_idx} loss is NaN/inf, skipping batch")
@@ -691,7 +694,20 @@ def make_train_auc_loader(train_loader, max_samples, seed, batch_size, num_worke
                       shuffle=False, num_workers=num_workers, pin_memory=True)
 
 
+def train_supervised(config):
+    from utils.supervised import run_classifier
+    return run_classifier(config, train_one_epoch, import_class)
+
+
 def main():
+    if any(arg.split('=', 1)[0] == '--config' for arg in sys.argv[1:]):
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        parser.add_argument('--config', required=True, action='append')
+        paths = parser.parse_args().config
+        if len(paths) != 1:
+            parser.error('provide exactly one --config')
+        print(json.dumps(train_supervised(json.loads(Path(paths[0]).read_text())), indent=2))
+        return
     print("DEBUG:0")
     args = parse_args()
     if args.train_auc_max_samples < 0:
