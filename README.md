@@ -50,6 +50,11 @@ python -m utils.supervised --run_dir run --files new.root --output scored.root
 - `disco.subset` selects a class, a pooled list of classes, `each` or `all`.
   The joint penalty uses squared distance correlation. Choose its strength on
   development data and check each protected distribution separately.
+- `disco.mode: "per_variable"` instead computes each protected variable's
+  squared distance correlation separately and combines them with optional
+  nonnegative `weights` in protected-variable order (default equal weights).
+  Its denominator is the fixed sum of weights, including variables whose
+  current batch gives zero contribution. The default `joint` mode is unchanged.
 - `seeds` trains models on the same split. `working_point.efficiency` sets a cut
   on the mean softmax score for `pos_class` (default 1) using validation positives
   or optional labeled `working_point.files`. Ties at the cut pass. Use `threshold`
@@ -59,6 +64,74 @@ python -m utils.supervised --run_dir run --files new.root --output scored.root
   `utils.supervised.verify_supervised_run(run_dir)` also checks inputs and splits.
   For weighted diagnostics use event-level keys: weights are summed within each
   event and bin before squaring. Signed bins do not report a probability efficiency.
+
+The JSON supervised trainer accepts optional `optimizer` (`name`: `Adam`, `AdamW`
+or `SGD`; `args`: native PyTorch arguments except `lr`), `scheduler` (`StepLR` or
+`ReduceLROnPlateau`, with `args`), and `early_stopping` (`patience`, `min_delta`).
+The top-level `lr` is the sole initial learning rate. Defaults remain Adam, no
+scheduler and the full epoch budget. Checkpoints use minimum validation loss;
+the manifest records each epoch's learning rate and each seed's stop reason.
+
+**Validation-only DisCo scan.** Run the synthetic ROOT CPU example with
+`python examples/disco_scan_cpu_demo.py`, or call `utils.disco_scan.run_scan(config)`
+and `python -m utils.disco_scan --config scan.json`. The scan JSON contains
+`training` (a supervised config), `run_dir`, `lambdas` (including zero),
+`efficiency`, optional named `regions` (selection expressions), `strata` (column
+names), `bootstrap_reps`, and `bootstrap_seed`. `training.group_by` controls
+paired bootstrap units independently of `strata`. Separate validation inputs must
+contain the protected variables and scan-only region/strata columns; scan-only
+columns need not appear in training inputs. Incompatible numeric types across
+evaluation files that could promote integers to floats are rejected. Test inputs
+and independent working-point files are rejected. Each point is replayable and `scan.json`/`scan.csv` record the
+results and non-dominated background-retention/spectrum-deviation points; no
+lambda is selected automatically. Without defined regions the Pareto status is
+undefined. Bootstrap intervals condition on frozen models, scores and cuts.
+After choosing and locking lambda using development data, train the locked setup
+and use independent calibration and test samples in a separate supervised run.
+
+The scan automatically writes `pareto.png/pdf`, `ks_by_variable.png/pdf`,
+`scan_seeds.csv` and `scan.json`. Each point's `comparison.worst` contains
+baseline and selected Dmax and their paired difference, with separate valid
+bootstrap counts and 95% intervals in `bootstrap`; the selected interval is
+the Pareto vertical interval, not the difference interval. `seeds` records each
+model's independently fitted validation threshold and metrics; `seed_summary`
+reports mean, standard deviation and valid count across seeds. The main point
+metrics still use the ensemble's mean probability and its validation threshold.
+These seed summaries describe variation, not an independent test-set estimate.
+
+Re-render even an older saved report without ROOT or a model:
+
+```bash
+python -m utils.scan_plots path/to/scan.json path/to/new-plot-directory
+```
+
+Run the complete synthetic example, optionally retaining its new output directory:
+
+```bash
+OMP_NUM_THREADS=1 MPLBACKEND=Agg python examples/reporting_cpu_demo.py
+OMP_NUM_THREADS=1 MPLBACKEND=Agg python examples/reporting_cpu_demo.py --output /tmp/deeplpa-report-demo
+```
+
+It trains a weighted two-variable scan using a noisy mass proxy and a separate
+discriminant (neither protected variable is a model input), reads the seed and
+paired-interval reports, renders current and simulated old reports, and runs grouped K-fold.
+All generated data are synthetic; the small run and 30 bootstrap replicates
+illustrate interfaces, not physics conclusions.
+
+**Fixed-configuration grouped K-fold.** Supply a supervised config with only
+`data.train`, a nonempty `group_by`, a `run_dir` that does not yet exist, and
+either `working_point.efficiency` or a fixed `threshold`. Run:
+
+```bash
+python -m utils.supervised_kfold path/to/supervised.json --folds 5
+```
+
+`utils.supervised_kfold.run_grouped_kfold(config, folds=5)` is the Python API.
+Outer test groups are disjoint from the inner training and validation groups;
+each fold fits its own model, preprocessing and working point. The
+`oof_predictions.npz` contains one out-of-fold prediction for each eligible row
+and marks excluded rows; `kfold_summary.json` gives per-fold and pooled metrics.
+This evaluates a fixed configuration, not a nested hyperparameter scan.
 
 **CWoLa.** Configure two disjoint mixture selections and event keys in the
 [CWoLa example](examples/cwola_config.example.json). Keep label-defining and

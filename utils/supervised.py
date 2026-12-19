@@ -52,7 +52,7 @@ def validate_config(config):
     json.dumps(config, allow_nan=False)
     if ('working_point' in config and 'threshold' in config) or ('seed' in config and 'seeds' in config):
         raise ValueError('conflicting working_point/threshold or seed/seeds')
-    optional = set(config) & {'seeds','working_point','threshold','diagnostics'}
+    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping'}
     cfg = _options(deepcopy(config), dict(tree_name='Tree1', pos_class=1, num_classes=2, group_by=[],
         split_seed=42, seed=42, val_ratio=.2, model_class='model.MLP.MLP', model_args={},
         loss_class='torch.nn.CrossEntropyLoss', loss_args={}, batch_size=64, epochs=10, lr=.001,
@@ -81,13 +81,20 @@ def validate_config(config):
         if type(cfg[key]) is not int or cfg[key] < low: raise ValueError(f'invalid {key}')
     if type(cfg['lr']) not in (int, float) or cfg['lr'] <= 0 or type(cfg['val_ratio']) not in (int, float) or not 0 < cfg['val_ratio'] < 1:
         raise ValueError('invalid lr or val_ratio')
+    _training_controls(cfg)
     if not isinstance(cfg['missing_sentinels'], list) or any(type(v) not in (float,int) for v in cfg['missing_sentinels']):
         raise ValueError('missing_sentinels must be numeric')
-    d = _options(cfg['disco'], {'protected': [], 'subset': cfg['pos_class'], 'lambda': 0.,
-                 'score_class': cfg['pos_class'], 'max_samples': 512, 'mode': 'joint'})
-    if type(d['lambda']) not in (int, float) or d['lambda'] < 0 or d['mode'] != 'joint' or type(d['max_samples']) is not int or d['max_samples'] < 4:
+    disco_defaults = {'protected': [], 'subset': cfg['pos_class'], 'lambda': 0.,
+                      'score_class': cfg['pos_class'], 'max_samples': 512, 'mode': 'joint'}
+    if 'weights' in cfg['disco']: disco_defaults['weights'] = None
+    d = _options(cfg['disco'], disco_defaults)
+    if type(d['lambda']) not in (int, float) or d['lambda'] < 0 or d['mode'] not in ('joint', 'per_variable') or type(d['max_samples']) is not int or d['max_samples'] < 4:
         raise ValueError('invalid DisCo lambda, mode or sample cap')
     if not _names(d['protected']) and d['lambda']: raise ValueError('missing DisCo protected columns')
+    if 'weights' in d:
+        w = d['weights']
+        if d['mode'] != 'per_variable' or not isinstance(w, list) or len(w) != len(d['protected']) or any(type(v) not in (int, float) or not np.isfinite(v) or v < 0 for v in w) or not any(w):
+            raise ValueError('DisCo weights require per_variable mode and one finite nonnegative weight per protected column, with positive sum')
     subset = d['subset']
     classes = subset if isinstance(subset, list) else [subset]
     if subset in ('each', 'all'): classes = [cfg['pos_class']]
@@ -218,7 +225,7 @@ def _mapped_roles(mapping, cols, fingerprints):
     return np.array([table.get(k, 'unknown') for k in zip(cols[mapping['source']].tolist(), cols[mapping['tag']].tolist())])
 
 
-def _partition(cfg, cols, pool, initial, run, fingerprints):
+def _partition(cfg, cols, pool, initial, run, fingerprints, *, split=True):
     audit, selection = cfg['audit'], cfg['selection']
     y = cols[cfg['target']]
     roles = initial.copy()
@@ -255,6 +262,10 @@ def _partition(cfg, cols, pool, initial, run, fingerprints):
         identity = (initial[i], role)
         if assigned.setdefault(key, identity) != identity: raise ValueError('event overlap between roles')
         if role == 'train': training.setdefault(key, []).append(i)
+    if not split:
+        report.update(final=cross(roles), final_counts=dict(Counter(roles.tolist())))
+        (run/'audit.json').write_text(json.dumps(report, indent=2))
+        return roles
     if not cfg['data']['validation']:
         _, val = train_test_split(list(training), test_size=cfg['val_ratio'], random_state=cfg['split_seed'])
         for key in val: roles[training[key]] = 'validation'
@@ -290,6 +301,22 @@ class SubsetDisco:
         elif subset == 'all': groups = [np.unique(labels).tolist()]
         else: groups = [subset if isinstance(subset, list) else [subset]]
         for classes in groups:
+            if spec.get('mode', 'joint') == 'per_variable':
+                weights = np.asarray(spec.get('weights', [1.] * protected.shape[1]), dtype=float)
+                weights = weights / weights.max()
+                weights = weights / weights.sum()
+                columns = []
+                selected = np.isin(labels, classes)
+                for j, weight in enumerate(weights):
+                    x = protected[selected & np.isfinite(protected[:, j]), j]
+                    if weight and not len(x):
+                        raise ValueError(f'no valid training values for protected {spec["protected"][j]} in classes {classes}')
+                    center = float(x.mean()) if len(x) else 0.
+                    scale = float(x.std()) if len(x) else 0.
+                    columns.append(dict(name=spec['protected'][j], weight=float(weight), count=len(x),
+                                        center=center, scale=scale or 1., constant=bool(len(x) and scale == 0)))
+                self.groups.append(dict(classes=classes, variables=columns))
+                continue
             x = protected[np.isin(labels, classes) & np.isfinite(protected).all(1)]
             if not len(x): raise ValueError(f'no valid training protected rows for classes {classes}')
             std = x.std(0)
@@ -299,12 +326,27 @@ class SubsetDisco:
 
     def reset(self):
         self.rows = [0]*len(self.groups)
+        self.variable_rows = [[0]*len(group['variables']) for group in self.groups] if self.spec.get('mode', 'joint') == 'per_variable' else []
         self.penalty_sum = self.classification_sum = 0.
 
     def term(self, logits, labels, values):
         score = logits.softmax(1)[:, self.spec['score_class']]
         terms = []
         for i, group in enumerate(self.groups):
+            if self.spec.get('mode', 'joint') == 'per_variable':
+                group_term = score[:0].sum()
+                for j, variable in enumerate(group['variables']):
+                    if not variable['weight'] or variable['constant']: continue
+                    selected = torch.isin(labels, labels.new_tensor(group['classes'])) & torch.isfinite(values[:, j]) & torch.isfinite(score)
+                    z = values[selected, j].double()
+                    if len(z) < 4: continue
+                    z = (z-variable['center']) / variable['scale']
+                    cap = self.spec['max_samples']
+                    self.variable_rows[i][j] += min(len(z), cap)
+                    self.rows[i] += min(len(z), cap)
+                    group_term = group_term + variable['weight'] * disco_loss(score[selected], z, max_samples=cap, generator=self.generator)
+                terms.append(group_term)
+                continue
             selected = torch.isin(labels, labels.new_tensor(group['classes'])) & torch.isfinite(values).all(1)
             z = values[selected].double()
             if len(z) < 4: continue
@@ -343,6 +385,45 @@ def _logits(model, x, device, batch):
     return torch.cat([model(t.to(device)).cpu() for t in torch.from_numpy(x).split(batch)])
 
 
+def _training_controls(cfg, parameters=None):
+    optimizers = {name: getattr(torch.optim, name) for name in ('Adam', 'AdamW', 'SGD')}
+    schedulers = {name: getattr(torch.optim.lr_scheduler, name) for name in ('StepLR', 'ReduceLROnPlateau')}
+    optimizer_spec = cfg.get('optimizer', {'name': 'Adam', 'args': {}})
+    scheduler_spec = cfg.get('scheduler')
+    def options(spec, choices, forbidden):
+        if not isinstance(spec, dict) or set(spec) - {'name', 'args'} or not isinstance(spec.get('name'), str) or spec['name'] not in choices:
+            raise ValueError('invalid training control specification')
+        args = spec.get('args', {})
+        cls = choices[spec['name']]
+        if not isinstance(args, dict) or args.keys() & forbidden or args.keys() - inspect.signature(cls).parameters.keys():
+            raise ValueError('invalid training control arguments')
+        return cls, args
+    opt_cls, opt_args = options(optimizer_spec, optimizers, {'params', 'lr'})
+    early = cfg.get('early_stopping')
+    if early is not None:
+        if not isinstance(early, dict) or set(early) - {'patience', 'min_delta'} or 'patience' not in early:
+            raise ValueError('invalid early_stopping')
+        if type(early['patience']) is not int or early['patience'] < 1 or type(early.get('min_delta', 0)) not in (int, float) or early.get('min_delta', 0) < 0:
+            raise ValueError('invalid early_stopping patience or min_delta')
+    try:
+        optimizer = opt_cls(parameters if parameters is not None else [torch.nn.Parameter(torch.zeros(1))], lr=cfg['lr'], **opt_args)
+        scheduler = None
+        if scheduler_spec is not None:
+            cls, args = options(scheduler_spec, schedulers, {'optimizer'})
+            if cls is schedulers['StepLR'] and (type(args.get('step_size')) is not int or args['step_size'] < 1):
+                raise ValueError('StepLR step_size must be a positive integer')
+            if cls is schedulers['ReduceLROnPlateau'] and args.get('mode', 'min') != 'min':
+                raise ValueError('ReduceLROnPlateau must minimize validation loss')
+            if 'gamma' in args and (type(args['gamma']) not in (int, float) or args['gamma'] <= 0):
+                raise ValueError('scheduler gamma must be positive')
+            if cls is schedulers['ReduceLROnPlateau'] and (type(args.get('patience', 10)) is not int or args.get('patience', 10) < 0):
+                raise ValueError('scheduler patience must be a nonnegative integer')
+            scheduler = cls(optimizer, **args)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'invalid training control: {exc}') from exc
+    return optimizer, scheduler
+
+
 def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
     train, val = roles == 'train', roles == 'validation'
     seed, device, spec = cfg['seed'], cfg['device'], cfg['disco']
@@ -365,8 +446,10 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
     # Merge a final singleton into the preceding batch for BatchNorm.
     n, size = len(tensors[0]), cfg['batch_size']
     rng = torch.Generator().manual_seed(seed)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg['lr'])
+    optimizer, scheduler = _training_controls(cfg, model.parameters())
     history, best = [], float('inf')
+    early, reference, stale = cfg.get('early_stopping'), float('inf'), 0
+    stop_reason = 'epoch_budget'
     for epoch in range(cfg['epochs']):
         batches = list(torch.randperm(n, generator=rng).split(size))
         if len(batches[-1]) == 1: batches[-2:] = [torch.cat(batches[-2:])]
@@ -376,16 +459,28 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
         logits = _logits(model, x[val], device, size)
         validation = criterion(logits.to(device), torch.tensor(labels[val], dtype=torch.long, device=device)).item()
         if not np.isfinite([loss, validation]).all(): raise ValueError('nonfinite training or validation loss')
-        history.append(dict(epoch=epoch+1, loss=loss, accuracy=acc, validation_loss=validation,
+        history.append(dict(epoch=epoch+1, loss=loss, accuracy=acc, validation_loss=validation, lr=optimizer.param_groups[0]['lr'],
             classification_loss=penalty.classification_sum/n if penalty else loss,
             penalty_loss=penalty.penalty_sum/n if penalty else 0., penalty_rows=sum(penalty.rows) if penalty else 0,
             penalty_rows_by_group=penalty.rows if penalty else []))
+        if penalty and penalty.variable_rows:
+            history[-1]['penalty_rows_by_variable'] = [row[:] for row in penalty.variable_rows]
         if validation < best:
             best, best_epoch = validation, epoch+1
             torch.save(model.state_dict(), run/'model.pt')
+        if scheduler is not None:
+            if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau): scheduler.step(validation)
+            else: scheduler.step()
+        if early is not None:
+            if validation < reference - early.get('min_delta', 0): reference, stale = validation, 0
+            else: stale += 1
+            if stale >= early['patience']:
+                stop_reason = 'early_stopping'
+                break
     model.load_state_dict(torch.load(run/'model.pt', map_location=device, weights_only=True))
     scores = _logits(model, x, device, size).softmax(1).numpy()
-    return scores, dict(best_epoch=best_epoch, history=history, disco_groups=penalty.groups if penalty else [])
+    return scores, dict(best_epoch=best_epoch, history=history, disco_groups=penalty.groups if penalty else [],
+                        stop_reason=stop_reason, budget_exhausted_best_last=stop_reason == 'epoch_budget' and best_epoch == len(history))
 
 
 def lock_threshold(cfg, scores, labels, roles):
@@ -452,6 +547,10 @@ def run_classifier(config, epoch_fn, import_class):
     cols, pool, initial, identity, fingerprints = _read(cfg)
     run.mkdir(parents=True, exist_ok=False)
     roles = _partition(cfg, cols, pool, initial, run, fingerprints)
+    return _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epoch_fn, import_class)
+
+
+def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epoch_fn, import_class):
     x, mask = feature_matrix(cfg, cols)
     train = roles == 'train'
     scaler = fit_masked_scaler(x[train], mask[train], cfg['impute'])
@@ -510,7 +609,7 @@ def verify_supervised_run(run_dir, *, artifacts_only=False):
     return manifest
 
 
-def predict_supervised(run_dir, columns, device='cpu'):
+def predict_supervised_members(run_dir, columns, device='cpu'):
     from main import import_class
     run = Path(run_dir)
     manifest = verify_supervised_run(run, artifacts_only=True)
@@ -523,7 +622,11 @@ def predict_supervised(run_dir, columns, device='cpu'):
     for member in manifest['members']:
         model.load_state_dict(torch.load(run/member['model'], map_location=device, weights_only=True))
         predictions.append(_logits(model, x, device, cfg['batch_size']).softmax(1).numpy())
-    return np.mean(predictions, axis=0)
+    return predictions
+
+
+def predict_supervised(run_dir, columns, device='cpu'):
+    return np.mean(predict_supervised_members(run_dir, columns, device), axis=0)
 
 
 def _raw_features(cfg):
