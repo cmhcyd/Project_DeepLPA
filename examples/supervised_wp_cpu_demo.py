@@ -35,12 +35,18 @@ def write_root(path, fields):
     return str(path)
 
 
-def demo(base):
+def demo(base, weighted=False):
     write_root(base/'training.root', sample())
     test = sample(500,128)
     write_root(base/'test.root', test)
     write_root(base/'blind.root', {k:test[k] for k in ('x','y')})
-    (base/'config.json').write_text((PROJECT/'examples/supervised_wp.example.json').read_text())
+    config = json.loads((PROJECT/'examples/supervised_wp.example.json').read_text())
+    if weighted:
+        config['event_weights'] = dict(train=dict(expression='1 + period'),
+            validation=dict(expression='1 + period'), calibration=dict(expression='scale'),
+            evaluation=dict(nominal='scale', signed='weight * scale'), evaluation_unit='event',
+            weight_distribution='divide_by_candidate_count', bootstrap_reps=100, seed=23)
+    (base/'config.json').write_text(json.dumps(config, indent=2))
     subprocess.run([sys.executable,str(PROJECT/'main.py'),'--config','config.json'],cwd=base,check=True)
     subprocess.run([sys.executable,'-m','utils.supervised','--run_dir',str(base/'run'),
                     '--files',str(base/'blind.root'),'--output',str(base/'replay.root')],cwd=PROJECT,check=True)
@@ -49,15 +55,20 @@ def demo(base):
             np.testing.assert_array_equal(pred[key][-128:],replay['Events']['supervised_'+key].array(library='np'))
     report = json.loads((base/'run/diagnostics.json').read_text())
     assert len(report['rows'])==4
+    if weighted:
+        metrics = json.loads((base/'run/weights.json').read_text())['evaluation']
+        assert metrics['signed']['auc'] is None and metrics['nominal']['auc'] is not None
+        print('Weighted evaluation: 64 independent events, nominal AUC', metrics['nominal']['auc'])
     print('PASS: 2 seeds, validation WP, 128 unlabeled replay rows, 4 diagnostic groups')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workdir',type=Path)
+    parser.add_argument('--weighted', action='store_true')
     args = parser.parse_args()
     if args.workdir:
         args.workdir.mkdir(parents=True)
-        demo(args.workdir.resolve())
+        demo(args.workdir.resolve(), args.weighted)
     else:
-        with TemporaryDirectory() as d: demo(Path(d))
+        with TemporaryDirectory() as d: demo(Path(d), args.weighted)

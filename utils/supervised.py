@@ -27,7 +27,8 @@ from .weighted import compare_selections
 from .preprocessing import (apply_masked_scaler, derive_features, derived_dependencies,
                             fit_masked_scaler, valid_values, validate_encoding,
                             fit_encoding, apply_encoding)
-from .model_selection import validate_model_selection, selection_loss
+from .model_selection import validate_model_selection, selection_loss, weighted_threshold
+from . import event_weights as ew
 
 
 def _options(obj, defaults, required=()):
@@ -54,7 +55,7 @@ def validate_config(config):
     json.dumps(config, allow_nan=False)
     if ('working_point' in config and 'threshold' in config) or ('seed' in config and 'seeds' in config):
         raise ValueError('conflicting working_point/threshold or seed/seeds')
-    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping', 'encoding', 'model_selection', 'profile_features'}
+    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping', 'encoding', 'model_selection', 'profile_features', 'event_weights'}
     if type(config.get('profile_features', False)) is not bool:
         raise ValueError('profile_features must be boolean')
     cfg = _options(deepcopy(config), dict(tree_name='Tree1', pos_class=1, num_classes=2, group_by=[],
@@ -118,6 +119,10 @@ def validate_config(config):
         for key in _names([mapping['source'], mapping['tag']]):
             if key not in audit['group_by']: audit['group_by'].append(key)
     blocked = {cfg['target'], *cfg['group_by'], *d['protected'], *audit['group_by']}
+    if 'event_weights' in cfg:
+        ew.validate_weights(cfg)
+        for columns in ew.input_columns(cfg).values():
+            blocked.update(columns)
     region = cfg.get('model_selection', {}).get('region')
     if region:
         if region['column'] in {cfg['target'], *cfg['group_by'], *audit['group_by']}:
@@ -169,7 +174,9 @@ def _read(cfg):
     protected = set(cfg['disco']['protected']) if cfg['disco']['lambda'] else set()
     region = cfg.get('model_selection', {}).get('region')
     selection_keys = {region['column']} if region else set()
-    parts = {k: [] for k in keys | diagnostics | protected | train_keys | selection_keys}
+    by_role = ew.input_columns(cfg) if 'event_weights' in cfg else {}
+    columns = (keys | diagnostics | protected | selection_keys).union(*by_role.values())
+    parts = {k: [] for k in columns | train_keys}
     train_parts = {k: [] for k in train_keys}
     files, roles, entries, file_ids = [], [], [], []
     fingerprints = []
@@ -187,6 +194,7 @@ def _read(cfg):
                 tree = f[cfg['tree_name']]
                 n = tree.num_entries
                 required = keys.copy()
+                required.update(by_role.get(role, ()))
                 if role == 'train': required.update(protected | train_keys)
                 if role == 'validation' or (role == 'train' and not cfg['data']['validation']): required.update(selection_keys)
                 if role in requested: required.update(diagnostics)
@@ -203,7 +211,7 @@ def _read(cfg):
             entries.append(np.arange(n)); file_ids.append(np.full(n,len(files)))
             files.append(str(path)); roles.append(np.full(n, role, dtype='U10'))
     cols = {}
-    for k in keys | diagnostics | protected | selection_keys:
+    for k in columns:
         chunks = parts[k]
         if not chunks: raise ValueError(f'no input for required column {k}')
         present = dict(chunks)
@@ -438,7 +446,7 @@ def _training_controls(cfg, parameters=None):
     return optimizer, scheduler
 
 
-def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
+def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None):
     train, val = roles == 'train', roles == 'validation'
     seed, device, spec = cfg['seed'], cfg['device'], cfg['disco']
     torch.manual_seed(seed)
@@ -449,7 +457,19 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
         weight = torch.tensor(args['weight'], dtype=torch.float32)
         if weight.shape != (cfg['num_classes'],) or not (weight > 0).all(): raise ValueError('invalid class weights')
         args['weight'] = weight
-    criterion = _construct(import_class(cfg['loss_class']), args).to(device)
+    weighted_train = weights is not None and not np.all(weights['train'] == 1)
+    weighted_validation = weights is not None and not np.all(weights['validation'] == 1)
+    loss_class = import_class(cfg['loss_class'])
+    if weighted_train or weighted_validation:
+        if args.get('reduction', 'mean') != 'mean':
+            raise ValueError('event weights require mean reduction')
+    if weighted_train:
+        args['reduction'] = 'none'
+    criterion = _construct(loss_class, args).to(device)
+    val_criterion = criterion
+    if weighted_validation != weighted_train:
+        val_args = dict(args, reduction='none' if weighted_validation else 'mean')
+        val_criterion = _construct(loss_class, val_args).to(device)
     tensors = [torch.from_numpy(x[train]), torch.tensor(labels[train], dtype=torch.long)]
     penalty = None
     if spec['lambda']:
@@ -457,6 +477,10 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
         protected[~valid_values(protected, cfg['missing_sentinels'])] = np.nan
         penalty = SubsetDisco(spec, labels[train], protected, seed)
         tensors.append(torch.from_numpy(protected))
+    if weighted_train:
+        tensors.append(torch.from_numpy(weights['train']))
+    if weighted_validation:
+        val_weights = torch.as_tensor(weights['validation'], device=device)
     # Merge a final singleton into the preceding batch for BatchNorm.
     n, size = len(tensors[0]), cfg['batch_size']
     rng = torch.Generator().manual_seed(seed)
@@ -470,20 +494,37 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
         values = cols[region['column']][val]
         selected_val = np.asarray(valid_values(values, cfg['missing_sentinels']) &
                                   (values >= region['low']) & (values < region['high']), dtype=bool)
+    validation_labels = torch.as_tensor(labels[val], dtype=torch.long, device=device)
+    if selection:
+        metric_labels = labels[val][selected_val]
+        metric_weights = weights['validation'][selected_val] if weights is not None else None
+        metric_groups = None
+        if weights is not None and cfg['event_weights']['evaluation_unit'] == 'event':
+            if not selected_val.any(): raise ValueError('empty model selection region')
+            ids = ew.group_ids(cfg, cols, val)
+            included, metric_groups = np.unique(ids[selected_val], return_inverse=True)
+            metric_labels = ew.constant_per_event(labels[val], ids)[included]
+            metric_weights = ew.constant_per_event(weights['validation'], ids)[included]
+            if cfg['event_weights']['weight_distribution'] == 'divide_by_candidate_count':
+                metric_weights *= np.bincount(ids)[included]
     stop_reason = 'epoch_budget'
     for epoch in range(cfg['epochs']):
         batches = list(torch.randperm(n, generator=rng).split(size))
         if len(batches[-1]) == 1: batches[-2:] = [torch.cat(batches[-2:])]
         loader = DataLoader(TensorDataset(*tensors), batch_sampler=batches)
         if penalty: penalty.reset()
-        loss, acc = epoch_fn(model, loader, optimizer, criterion, device, 'classification', penalty=penalty)
+        loss, acc = epoch_fn(model, loader, optimizer, criterion, device, 'classification', penalty=penalty,
+                             **({'weighted': True} if weighted_train else {}))
         logits = _logits(model, x[val], device, size)
-        validation = criterion(logits.to(device), torch.tensor(labels[val], dtype=torch.long, device=device)).item()
+        validation = (ew.classification_loss(val_criterion, logits.to(device), validation_labels, val_weights)
+                      if weighted_validation else val_criterion(logits.to(device), validation_labels)).item()
         if not np.isfinite([loss, validation]).all(): raise ValueError('nonfinite training or validation loss')
         metric = validation
         if selection:
-            positive_scores = logits.softmax(1)[:, cfg['pos_class']].numpy()
-            metric = selection_loss(positive_scores[selected_val], labels[val][selected_val], cfg['pos_class'], selection)
+            positive_scores = logits.softmax(1)[:, cfg['pos_class']].numpy()[selected_val]
+            if metric_groups is not None:
+                positive_scores = ew.max_per_event(metric_groups, positive_scores)
+            metric = selection_loss(positive_scores, metric_labels, cfg['pos_class'], selection, metric_weights)
         if not np.isfinite(metric): raise ValueError('nonfinite model selection loss')
         history.append(dict(epoch=epoch+1, loss=loss, accuracy=acc, validation_loss=validation, lr=optimizer.param_groups[0]['lr'],
             classification_loss=penalty.classification_sum/n if penalty else loss,
@@ -510,20 +551,30 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
                         stop_reason=stop_reason, budget_exhausted_best_last=stop_reason == 'epoch_budget' and best_epoch == len(history))
 
 
-def lock_threshold(cfg, scores, labels, roles):
+def lock_threshold(cfg, scores, labels, roles, weights=None, cols=None):
     if 'working_point' not in cfg:
         return dict(source='fixed', threshold=cfg['threshold'], comparison='>=')
     wp = cfg['working_point']
     source = 'calibrate' if 'files' in wp else 'validation'
-    reference = scores[(roles == source) & (labels == cfg['pos_class'])]
+    mask = roles == source
+    target, reference = labels[mask], scores[mask]
+    if weights is not None and cfg['event_weights']['evaluation_unit'] == 'event':
+        target, reference, grouped = ew.event_view(ew.group_ids(cfg, cols, mask), target, reference, {'w': weights})
+        weights = grouped['w']
+    positive = target == cfg['pos_class']
+    reference = reference[positive]
     if not len(reference) or not np.isfinite(reference).all():
         raise ValueError('missing or nonfinite working point scores')
-    rank = int((Decimal(str(wp['efficiency'])) * len(reference)).to_integral_value(rounding=ROUND_CEILING))
-    threshold = np.partition(reference, -rank)[-rank]
+    if weights is None:
+        rank = int((Decimal(str(wp['efficiency'])) * len(reference)).to_integral_value(rounding=ROUND_CEILING))
+        threshold = np.partition(reference, -rank)[-rank]
+    else:
+        weights = weights[positive]
+        threshold = weighted_threshold(reference, weights, wp['efficiency'])
     return dict(source=source, comparison='>=', ties='include all', threshold=float(threshold),
                 reference_count=len(reference), requested_efficiency=wp['efficiency'],
                 ties_at_threshold=int((reference == threshold).sum()),
-                achieved_efficiency=float((reference >= threshold).mean()))
+                achieved_efficiency=float(np.average(reference >= threshold, weights=weights)))
 
 
 def _diagnostics(cfg, cols, roles, selected):
@@ -578,6 +629,7 @@ def run_classifier(config, epoch_fn, import_class):
 
 
 def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epoch_fn, import_class):
+    weights = ew.fit_weights(cfg, cols, roles) if 'event_weights' in cfg else None
     x, mask = feature_matrix(cfg, cols)
     train = roles == 'train'
     labels = cols[cfg['target']]
@@ -593,16 +645,19 @@ def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epo
     for seed in cfg.get('seeds', [cfg.get('seed')]):
         folder = run/f'seed_{seed}' if 'seeds' in cfg else run
         if folder != run: folder.mkdir()
-        probabilities, stats = _fit(dict(cfg, seed=seed), normalized, labels, cols, roles, folder, epoch_fn, import_class)
+        probabilities, stats = _fit(dict(cfg, seed=seed), normalized, labels, cols, roles, folder, epoch_fn, import_class, weights)
         predictions.append(probabilities)
         members.append(dict(seed=seed, model=str((folder/'model.pt').relative_to(run)),
                             sha256=_sha256(folder/'model.pt'), **stats))
     scores = np.mean(predictions, axis=0)
     score = scores[:, cfg['pos_class']]
-    wp = lock_threshold(cfg, score, labels, roles)
+    wp = lock_threshold(cfg, score, labels, roles, weights.get('calibration') if weights else None, cols)
     selected = score >= wp['threshold']
     np.savez(run/'predictions.npz', probabilities=scores, score=score, selected=selected)
     info = dict(ensemble='mean_softmax', members=members, working_point=wp)
+    if weights:
+        ew.save_report(cfg, cols, roles, score, selected, weights, run)
+        info['weight_artifacts'] = {name: _sha256(run/name) for name in ('weights.json','weights.png')}
     if cfg.get('profile_features'):
         from .feature_profile import profile_features
         info['feature_profile'] = profile_features(x[train], mask[train], cfg['features'])
@@ -633,6 +688,8 @@ def verify_supervised_run(run_dir, *, artifacts_only=False):
         for item in manifest['input_fingerprints']:
             check(Path(item['path']), item['sha256'], item['role'])
         check(run/'splits.npz', manifest['split_sha256'], 'split')
+        for name, digest in manifest.get('weight_artifacts', {}).items():
+            check(run/name, digest, 'weight report')
     check(run/'scaler.npz', manifest['preprocessing'].get('sha256'), 'scaler')
     if not manifest.get('members'): raise ValueError('missing models')
     for member in manifest['members']:

@@ -277,7 +277,7 @@ def get_datasets_and_loaders(args):
     
     return train_dataset, train_full_loader_for_save, test_dataset, train_loader, val_loader, test_loader, None, None
 
-def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalty=None):
+def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalty=None, weighted=False):
 
     feature_names = None
     try:
@@ -379,7 +379,11 @@ def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalt
                     print(f"  Error: No valid labels, skipping batch")
                     continue
                 
-            loss = criterion(logits, y_ce)
+            if weighted:
+                from utils.event_weights import classification_loss
+                loss = classification_loss(criterion, logits, y_ce, batch[-1].to(device))
+            else:
+                loss = criterion(logits, y_ce)
             if penalty is not None:
                 loss = penalty(loss, logits, y_ce, batch[2].to(device))
             

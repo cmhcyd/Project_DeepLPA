@@ -26,6 +26,10 @@ def run_grouped_kfold(config, folds=5):
     from main import import_class, train_one_epoch
 
     cfg = validate_config(config)
+    if 'event_weights' in cfg:
+        if config['event_weights'].get('evaluation_role', 'test') != 'test':
+            raise ValueError('grouped K-fold evaluates weights on held-out test rows only')
+        cfg['event_weights']['evaluation_role'] = 'test'
     if type(folds) is not int or folds < 2:
         raise ValueError('folds must be an integer of at least 2')
     if not cfg['group_by']:
@@ -110,6 +114,10 @@ def run_grouped_kfold(config, folds=5):
                   threshold_semantics='threshold is cast to score dtype for selection; configured_threshold retains the original value',
                   metrics=_metrics(labels[eligible], oof[eligible, cfg['pos_class']],
                                    selected[eligible].astype(bool), cfg['pos_class']))
+    if 'event_weights' in cfg:
+        from .event_weights import evaluation
+        report['weighted'], _ = evaluation(cfg, cols, fold_id >= 0, oof[eligible, cfg['pos_class']],
+                                           selected[eligible].astype(bool))
     (run/'kfold_summary.json').write_text(json.dumps(report, indent=2, allow_nan=False))
     return report
 

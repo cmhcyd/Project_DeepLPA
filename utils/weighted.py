@@ -62,3 +62,116 @@ def weighted_histogram(values, bins, *, weights=None, event_keys=None):
     report = compare_selections(values, bins, mask, mask, weights=weights, event_keys=event_keys)
     return dict(edges=report['edges'], bins=[r['before'] for r in report['bins']],
                 **{key:report[key]['before'] for key in ('underflow','overflow','invalid')})
+
+
+def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_reps=0,
+                     seed=0, expected_yields=None):
+    """Evaluate fixed candidate selections with event-clustered statistics.
+
+    Histogram bins partition distinct scores into at most ten ordered groups.
+    Bootstrap intervals are 95% percentile intervals from shared event resamples.
+    Expected yields are pre-selection physical signal and background yields.
+    """
+    from sklearn.metrics import auc, roc_curve
+
+    signal, selected = np.asarray(signal), np.asarray(selected)
+    scores, groups = np.asarray(scores, dtype=float), np.asarray(groups)
+    if (signal.ndim != 1 or signal.dtype != bool or selected.shape != signal.shape
+            or selected.dtype != bool or scores.shape != signal.shape
+            or not np.isfinite(scores).all() or groups.shape != signal.shape
+            or not np.issubdtype(groups.dtype, np.integer)):
+        raise ValueError('expected aligned boolean masks, finite scores and integer groups')
+    n = len(signal)
+    ngroups = int(groups.max()) + 1 if n else 0
+    if n and (groups.min() != 0 or len(np.unique(groups)) != ngroups):
+        raise ValueError('groups must be dense event ids starting at zero')
+    if isinstance(bootstrap_reps, bool) or not isinstance(bootstrap_reps, (int, np.integer)) or bootstrap_reps < 0:
+        raise ValueError('bootstrap_reps must be a nonnegative integer')
+    if expected_yields is not None:
+        if (not isinstance(expected_yields, dict) or set(expected_yields) != {'signal', 'background'}
+                or any(not np.isfinite(v) or v < 0 for v in expected_yields.values())):
+            raise ValueError('expected_yields must contain finite nonnegative signal and background yields')
+    vectors = {}
+    for name, values in weights.items():
+        w = np.asarray(values, dtype=float)
+        if not isinstance(name, str) or w.shape != signal.shape or not np.isfinite(w).all():
+            raise ValueError('weights must map names to aligned finite vectors')
+        vectors[name] = w
+
+    def stats(w, mask):
+        v = w[mask]
+        event = np.bincount(groups[mask], weights=v, minlength=ngroups)
+        total, sumw2 = float(v.sum()), float(event @ event)
+        pos, neg = float(v[v > 0].sum()), float(v[v < 0].sum())
+        absolute = pos - neg
+        return dict(entries=int(mask.sum()), sumw=total, sumw2=sumw2,
+                    neff=total * total / sumw2 if sumw2 > 0 else None,
+                    positive_sumw=pos, negative_sumw=neg,
+                    negative_entries=int((v < 0).sum()),
+                    cancellation=1 - abs(total) / absolute if absolute > 0 else None)
+
+    def ratio(a, b):
+        return float(a / b) if b > 0 else None
+
+    def metrics(totals):
+        sb, sa, bb, ba = totals
+        se, be = ratio(sa, sb), ratio(ba, bb)
+        purity = ratio(sa, sa + ba)
+        significance = None
+        if expected_yields is not None and se is not None and be is not None:
+            s, b = expected_yields['signal'] * se, expected_yields['background'] * be
+            if s + b > 0:
+                significance = float(s / np.sqrt(s + b))
+        return dict(signal_efficiency=se, background_efficiency=be, purity=purity,
+                    significance=significance)
+
+    masks = (signal, signal & selected, ~signal, ~signal & selected)
+    distinct = np.unique(scores)
+    score_groups = np.array_split(distinct, min(10, len(distinct))) if n else []
+    reports, event_totals = {}, {}
+    for name, w in vectors.items():
+        signed = bool((w < 0).any())
+        totals = [stats(w, mask) for mask in masks]
+        report = dict(signed=signed, yields={
+            'signal': {'before': totals[0], 'after': totals[1]},
+            'background': {'before': totals[2], 'after': totals[3]}},
+            histogram=[], roc=None, auc=None, signal_efficiency=None,
+            background_efficiency=None, purity=None, significance=None, bootstrap=None)
+        for values in score_groups:
+            in_bin = (scores >= values[0]) & (scores <= values[-1])
+            report['histogram'].append(dict(score_min=float(values[0]), score_max=float(values[-1]),
+                signal={'before': stats(w, in_bin & masks[0]), 'after': stats(w, in_bin & masks[1])},
+                background={'before': stats(w, in_bin & masks[2]), 'after': stats(w, in_bin & masks[3])}))
+        if not signed:
+            report.update(metrics([item['sumw'] for item in totals]))
+            if totals[0]['sumw'] > 0 and totals[2]['sumw'] > 0:
+                fpr, tpr, thresholds = roc_curve(signal, scores, sample_weight=w, drop_intermediate=False)
+                finite = np.isfinite(thresholds)
+                report['roc'] = dict(thresholds=thresholds[finite].tolist(),
+                                     fpr=fpr[finite].tolist(), tpr=tpr[finite].tolist())
+                report['auc'] = float(auc(fpr, tpr))
+        reports[name] = report
+        if bootstrap_reps:
+            event_totals[name] = np.column_stack([
+                np.bincount(groups[mask], weights=w[mask], minlength=ngroups) for mask in masks])
+
+    if bootstrap_reps:
+        rng = np.random.default_rng(seed)
+        samples = {name: [] for name in vectors}
+        for _ in range(bootstrap_reps):
+            counts = np.bincount(rng.integers(ngroups, size=ngroups), minlength=ngroups) if ngroups else np.zeros(0)
+            for name, events in event_totals.items():
+                totals = counts @ events
+                row = dict(zip(('signal_before', 'signal_after', 'background_before', 'background_after'), totals))
+                if not reports[name]['signed']:
+                    row.update(metrics(totals))
+                samples[name].append(row)
+        for name, rows in samples.items():
+            intervals = {}
+            for key in rows[0]:
+                values = np.asarray([r[key] for r in rows if r[key] is not None and np.isfinite(r[key])])
+                intervals[key] = dict(interval=np.percentile(values, [2.5, 97.5]).tolist() if len(values) else None,
+                                      valid=int(len(values)))
+            reports[name]['bootstrap'] = dict(reps=bootstrap_reps, intervals=intervals)
+
+    return reports

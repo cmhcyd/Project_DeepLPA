@@ -65,6 +65,64 @@ python -m utils.supervised --run_dir run --files new.root --output scored.root
   For weighted diagnostics use event-level keys: weights are summed within each
   event and bin before squaring. Signed bins do not report a probability efficiency.
 
+### Event weights (supervised JSON)
+
+Add `event_weights` to a supervised config. For a synthetic ROOT example, run
+`python examples/supervised_wp_cpu_demo.py --weighted --workdir demo-weights`.
+
+```json
+{
+  "event_weights": {
+    "train": {"expression": "generation * correction", "normalization": "mean_one"},
+    "validation": {"expression": "generation * correction"},
+    "calibration": {"expression": "generation"},
+    "evaluation_role": "test",
+    "evaluation": {"nominal": "generation * correction", "alternative": "alternate"},
+    "weight_distribution": "divide_by_candidate_count",
+    "evaluation_unit": "event",
+    "bootstrap_reps": 500,
+    "seed": 23
+  }
+}
+```
+
+- Each expression reads scalar ROOT branches **only in its role**. An omitted
+  role has unit weights, not the weights of another role. Weight branches cannot
+  be features or their dependencies. Inference still needs only the features.
+  Calibration uses `working_point.files` or validation positives, never test
+  rows. Omit `calibration` for a fixed threshold.
+- Training, validation and calibration require finite nonnegative weights with
+  positive total weight. `mean_one` divides by the role mean after distribution
+  (default for training); `none` preserves the scale (default otherwise).
+  The loss is the minibatch mean of weight times per-row loss, not normalized
+  by minibatch weight. With cross-entropy class weights the denominator remains
+  the sum of target class weights. Nontrivial loss weighting requires a loss
+  supporting `reduction="none"` and returning one value per row. Zero-weight
+  rows contribute no classification loss but still enter preprocessing, batch
+  normalization and the unweighted DisCo term. Accuracy is a raw row fraction.
+- `per_candidate` (default) repeats each row's supplied weight. With
+  `divide_by_candidate_count`, the same event weight must occur on all its
+  candidates and is divided among surviving rows in the role. Use `group_by`
+  for independent event keys. The default `evaluation_unit` is `candidate`;
+  `event` requires common labels and weights within a group, counts its weight
+  once, and uses the maximum score (any candidate passes). This also applies
+  to calibration and the optional checkpoint metric, taking the maximum within
+  the configured region. Losses and exported scores remain candidate-level.
+- The evaluation role defaults to `test` when supplied, otherwise `validation`;
+  a labeled `eval_only` pool can be requested. All weight variants use the
+  same frozen cut. `weights.json` includes a score histogram, weighted ROC/AUC,
+  efficiency, selected-sample purity and event-clustered yields. Signed variants
+  report yields and statistics only. SumW2 squares the summed contributions of
+  each event, and Neff = SumW squared / SumW2 is a diagnostic, not a trial count.
+  To report S/sqrt(S+B), add `expected_yields` with `signal` and `background`
+  **preselection physical yields** inside `event_weights`, not MC row counts.
+- Bootstrap draws resample events jointly across variants at fixed predictions
+  and cuts; the report gives pointwise 95% percentile intervals and valid counts.
+  Without `group_by` each row is independent. `weights.png` shows the effective
+  weight distributions. Grouped K-fold also reports pooled `weighted` metrics
+  on out-of-fold selections; existing `metrics` remain unweighted. The separate
+  DisCo scan does not implement weighted scanning.
+
 The JSON supervised trainer accepts optional `optimizer` (`name`: `Adam`, `AdamW`
 or `SGD`; `args`: native PyTorch arguments except `lr`), `scheduler` (`StepLR` or
 `ReduceLROnPlateau`, with `args`), and `early_stopping` (`patience`, `min_delta`).

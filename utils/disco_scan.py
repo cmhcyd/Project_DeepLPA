@@ -108,6 +108,8 @@ def run_scan(config):
     if not isinstance(config, dict) or set(config) - {'training', 'lambdas', 'efficiency', 'regions', 'strata', 'bootstrap_reps', 'bootstrap_seed', 'run_dir'}:
         raise ValueError('invalid scan configuration')
     cfg = deepcopy(config['training'])
+    if 'event_weights' in cfg:
+        raise ValueError('DisCo scan metrics are unweighted; use supervised runs for event_weights')
     lambdas = config['lambdas']
     if not isinstance(lambdas, list) or not lambdas or any(type(v) not in (int, float) or not np.isfinite(v) or v < 0 for v in lambdas) or len(set(lambdas)) != len(lambdas) or 0 not in lambdas:
         raise ValueError('lambdas must be distinct, finite, nonnegative and include zero')
