@@ -29,6 +29,7 @@ from .preprocessing import (apply_masked_scaler, derive_features, derived_depend
                             fit_encoding, apply_encoding)
 from .model_selection import validate_model_selection, selection_loss, weighted_threshold
 from . import event_weights as ew
+from .physics_losses import PhysicsLosses, auxiliary_names, plot_losses
 
 
 def _options(obj, defaults, required=()):
@@ -55,7 +56,7 @@ def validate_config(config):
     json.dumps(config, allow_nan=False)
     if ('working_point' in config and 'threshold' in config) or ('seed' in config and 'seeds' in config):
         raise ValueError('conflicting working_point/threshold or seed/seeds')
-    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping', 'encoding', 'model_selection', 'profile_features', 'event_weights'}
+    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping', 'encoding', 'model_selection', 'profile_features', 'event_weights', 'physics_losses'}
     if type(config.get('profile_features', False)) is not bool:
         raise ValueError('profile_features must be boolean')
     cfg = _options(deepcopy(config), dict(tree_name='Tree1', pos_class=1, num_classes=2, group_by=[],
@@ -119,6 +120,8 @@ def validate_config(config):
         for key in _names([mapping['source'], mapping['tag']]):
             if key not in audit['group_by']: audit['group_by'].append(key)
     blocked = {cfg['target'], *cfg['group_by'], *d['protected'], *audit['group_by']}
+    if 'physics_losses' in cfg:
+        blocked.update(auxiliary_names(cfg['physics_losses']))
     if 'event_weights' in cfg:
         ew.validate_weights(cfg)
         for columns in ew.input_columns(cfg).values():
@@ -172,6 +175,8 @@ def _read(cfg):
         for spec in diag['regions'].values(): diagnostics.update(selection_variables(spec))
         if diag['before'] is not None: diagnostics.update(selection_variables(diag['before']))
     protected = set(cfg['disco']['protected']) if cfg['disco']['lambda'] else set()
+    if 'physics_losses' in cfg:
+        protected.update(auxiliary_names(cfg['physics_losses']))
     region = cfg.get('model_selection', {}).get('region')
     selection_keys = {region['column']} if region else set()
     by_role = ew.input_columns(cfg) if 'event_weights' in cfg else {}
@@ -482,6 +487,10 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None)
         protected[~valid_values(protected, cfg['missing_sentinels'])] = np.nan
         penalty = SubsetDisco(spec, labels[train], protected, seed)
         tensors.append(torch.from_numpy(protected))
+    physics = None
+    if 'physics_losses' in cfg:
+        physics = PhysicsLosses(cfg, cols, train)
+        tensors.append(torch.arange(len(tensors[0])))
     if weighted_train:
         tensors.append(torch.from_numpy(weights['train']))
     if weighted_validation:
@@ -516,8 +525,12 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None)
         if len(batches[-1]) == 1: batches[-2:] = [torch.cat(batches[-2:])]
         loader = DataLoader(TensorDataset(*tensors), batch_sampler=batches)
         if penalty: penalty.reset()
+        if physics: physics.reset()
+        options = {}
+        if weighted_train: options['weighted'] = True
+        if physics: options['physics'] = physics
         loss, acc = epoch_fn(model, loader, optimizer, criterion, device, 'classification', penalty=penalty,
-                             **({'weighted': True} if weighted_train else {}))
+                             **options)
         logits = _logits(model, x[val], device, size)
         validation = (ew.classification_loss(val_criterion, logits.to(device), validation_labels, val_weights)
                       if weighted_validation else val_criterion(logits.to(device), validation_labels)).item()
@@ -534,6 +547,9 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None)
             penalty_loss=penalty.penalty_sum/n if penalty else 0., penalty_rows=sum(penalty.rows) if penalty else 0,
             penalty_rows_by_group=penalty.rows if penalty else []))
         if selection: history[-1]['selection_loss'] = metric
+        if physics:
+            history[-1]['classification_loss'] = physics.classification_sum/n
+            history[-1]['physics_losses'] = {k:v/n for k,v in physics.sums.items()}
         if penalty and penalty.variable_rows:
             history[-1]['penalty_rows_by_variable'] = [row[:] for row in penalty.variable_rows]
         if metric < best:
@@ -548,6 +564,8 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None)
             if stale >= early['patience']:
                 stop_reason = 'early_stopping'
                 break
+    if physics:
+        plot_losses(history,cfg,run/'losses.png')
     model.load_state_dict(torch.load(run/'model.pt', map_location=device, weights_only=True))
     scores = _logits(model, x, device, size).softmax(1).numpy()
     return scores, dict(best_epoch=best_epoch, history=history, disco_groups=penalty.groups if penalty else [],
@@ -649,6 +667,8 @@ def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epo
         folder = run/f'seed_{seed}' if 'seeds' in cfg else run
         if folder != run: folder.mkdir()
         probabilities, stats = _fit(dict(cfg, seed=seed), normalized, labels, cols, roles, folder, epoch_fn, import_class, weights)
+        if 'physics_losses' in cfg:
+            stats['loss_plot_sha256'] = _sha256(folder/'losses.png')
         predictions.append(probabilities)
         members.append(dict(seed=seed, model=str((folder/'model.pt').relative_to(run)),
                             sha256=_sha256(folder/'model.pt'), **stats))
@@ -697,6 +717,8 @@ def verify_supervised_run(run_dir, *, artifacts_only=False):
     if not manifest.get('members'): raise ValueError('missing models')
     for member in manifest['members']:
         check(run/member['model'], member.get('sha256'), 'model')
+        if not artifacts_only and 'loss_plot_sha256' in member:
+            check((run/member['model']).with_name('losses.png'), member['loss_plot_sha256'], 'loss plot')
     return manifest
 
 

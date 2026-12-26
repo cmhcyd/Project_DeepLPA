@@ -1,6 +1,59 @@
 # Strategy extension contract
 
-The strategy layer is opt-in. Keep the existing `main.py` train/infer and HPO flows, model and loss constructors, checkpoint format, and `utils/` ROOT IO unchanged. The first consumer is a separate CPU toy runner using temporary synthetic TTrees. Explicit strategy support in the legacy CLI is not part of this contract.
+The strategy layer is opt-in. The masked-pretraining toy runner and additive supervised physics losses use the same registry. Legacy training, HPO and inference require no strategy configuration.
+
+## Additive supervised physics losses
+
+Add this field to a supervised configuration. Each term has a unique display
+name, positive coefficient, registered strategy, optional `strategy_args` and
+an optional list of raw scalar training branches.
+
+```json
+{
+  "physics_losses": {
+    "Mass moment": {"strategy": "background_moment", "coefficient": 5.0, "auxiliary_columns": ["mass"]}
+  }
+}
+```
+
+`background_moment` uses positive-weight background rows of each minibatch.
+It penalizes `Cov_w(p_signal, x)^2 / Var_w(x)` and returns differentiable zero
+for fewer than two usable rows or constant x. It targets linear dependence,
+not general shape independence. Check held-out shapes separately. The existing
+DisCo term is unchanged; training weights do not turn it into weighted DisCo.
+
+Register custom Python classes in the training process before calling
+`main.train_supervised(config)`. For example, to penalize the weighted second
+moment of background scores, register this term and set its `strategy` to
+`background_tail`, omitting `auxiliary_columns`:
+
+```python
+from strategy import Strategy, register_strategy
+
+class BackgroundTail(Strategy):
+    def compute_loss(self, model, batch, *, generator=None):
+        pos = batch['pos_class']
+        p = batch['predictions'][:, pos]
+        w = batch['event_weights'] * (batch['targets'] != pos)
+        return (w * p.square()).sum() / w.sum() if w.sum() > 0 else p.sum() * 0
+
+register_strategy('background_tail', BackgroundTail)
+```
+
+The training-only batch adds `logits`, softmax `predictions`, `pos_class`,
+effective nonnegative `event_weights` (ones by default), integer `group_ids`
+and the term's own `auxiliary_columns` mapping. Rows are shuffled together;
+an event can span minibatches. `model(batch['features'])` returns the cached
+logits, not a second stochastic forward. Terms must return finite scalar
+tensors connected to these logits. Auxiliary values must be finite and not
+configured missing sentinels. Direct and derived feature overlaps are rejected.
+Inference needs no strategy registration, targets, weights or auxiliary columns.
+
+Each seed's history records batch-size-weighted epoch means of raw terms in
+`physics_losses`. Total training loss is classification plus lambda times
+the DisCo penalty plus each term times its coefficient. `losses.png` shows
+these scaled contributions. Validation, checkpoint selection and calibration
+retain their original objectives. Archive external strategy sources separately.
 
 ## Training boundary
 

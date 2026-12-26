@@ -13,6 +13,12 @@ class StrategyMetadata(TypedDict, total=False):
     valid_mask: Tensor
     targets: Tensor
     mixture: Tensor
+    logits: Tensor
+    predictions: Tensor
+    event_weights: Tensor
+    auxiliary_columns: dict[str, Tensor]
+    group_ids: Tensor
+    pos_class: int
 
 
 class StrategyBatch(StrategyMetadata):

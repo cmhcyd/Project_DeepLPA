@@ -35,12 +35,17 @@ def write_root(path, fields):
     return str(path)
 
 
-def demo(base, weighted=False):
+def demo(base, weighted=False, physics=False):
     write_root(base/'training.root', sample())
     test = sample(500,128)
     write_root(base/'test.root', test)
     write_root(base/'blind.root', {k:test[k] for k in ('x','y')})
     config = json.loads((PROJECT/'examples/supervised_wp.example.json').read_text())
+    if physics:
+        config['disco'] = {'protected':['mass'], 'lambda':.1, 'subset':0}
+        config['physics_losses'] = {'Mass moment':dict(strategy='background_moment',
+                                                     auxiliary_columns=['mass'], coefficient=5.)}
+        config['epochs'] = 6
     if weighted:
         config['event_weights'] = dict(train=dict(expression='1 + period'),
             validation=dict(expression='1 + period'), calibration=dict(expression='scale'),
@@ -55,6 +60,14 @@ def demo(base, weighted=False):
             np.testing.assert_array_equal(pred[key][-128:],replay['Events']['supervised_'+key].array(library='np'))
     report = json.loads((base/'run/diagnostics.json').read_text())
     assert len(report['rows'])==4
+    if physics:
+        manifest = json.loads((base/'run/manifest.json').read_text())
+        assert manifest['raw_features']==['x','y']
+        for member in manifest['members']:
+            for row in member['history']:
+                expected = row['classification_loss'] + .1*row['penalty_loss'] + 5*row['physics_losses']['Mass moment']
+                np.testing.assert_allclose(row['loss'], expected, rtol=1e-6)
+        print('PASS: classification + DisCo + background moment, feature-only replay')
     if weighted:
         metrics = json.loads((base/'run/weights.json').read_text())['evaluation']
         assert metrics['signed']['auc'] is None and metrics['nominal']['auc'] is not None
@@ -66,9 +79,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workdir',type=Path)
     parser.add_argument('--weighted', action='store_true')
+    parser.add_argument('--physics', action='store_true')
     args = parser.parse_args()
     if args.workdir:
         args.workdir.mkdir(parents=True)
-        demo(args.workdir.resolve(), args.weighted)
+        demo(args.workdir.resolve(), args.weighted, args.physics)
     else:
-        with TemporaryDirectory() as d: demo(Path(d), args.weighted)
+        with TemporaryDirectory() as d: demo(Path(d), args.weighted, args.physics)

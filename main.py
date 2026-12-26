@@ -277,7 +277,7 @@ def get_datasets_and_loaders(args):
     
     return train_dataset, train_full_loader_for_save, test_dataset, train_loader, val_loader, test_loader, None, None
 
-def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalty=None, weighted=False):
+def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalty=None, weighted=False, physics=None):
 
     feature_names = None
     try:
@@ -379,13 +379,20 @@ def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalt
                     print(f"  Error: No valid labels, skipping batch")
                     continue
                 
+            event_weights = batch[-1].to(device) if weighted else None
             if weighted:
                 from utils.event_weights import classification_loss
-                loss = classification_loss(criterion, logits, y_ce, batch[-1].to(device))
+                loss = classification_loss(criterion, logits, y_ce, event_weights)
             else:
                 loss = criterion(logits, y_ce)
+            classification = loss
             if penalty is not None:
                 loss = penalty(loss, logits, y_ce, batch[2].to(device))
+            if physics is not None:
+                indices = batch[-2 if weighted else -1]
+                loss = loss + physics(classification, logits, x, y_ce, indices, event_weights)
+                if not torch.isfinite(loss):
+                    raise ValueError('nonfinite combined physics loss')
             
             if torch.isnan(loss) or torch.isinf(loss):
                 print(f"Warning: Batch {batch_idx} loss is NaN/inf, skipping batch")
@@ -424,6 +431,8 @@ def train_one_epoch(model, loader, optimizer, criterion, device, task, *, penalt
                 grad_inf = torch.isinf(param.grad).any()
                 
                 if grad_nan or grad_inf:
+                    if physics is not None:
+                        raise ValueError(f'nonfinite physics training gradient: {name}')
                     print(f"Warning: Gradient for {name} contains {'NaN' if grad_nan else ''}{' and ' if grad_nan and grad_inf else ''}{'inf' if grad_inf else ''}, fixing")
                     
                     param.grad[torch.isnan(param.grad)] = 0.0

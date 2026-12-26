@@ -47,6 +47,12 @@ python examples/supervised_wp_cpu_demo.py
 python examples/cwola_cpu_demo.py
 ```
 
+Run `python examples/supervised_wp_cpu_demo.py --weighted --physics --workdir demo-physics`
+to combine supervised classification, DisCo and a registered physics objective.
+The example checks the loss decomposition and replays a two-seed ensemble
+on an unlabeled ROOT tree containing only the two raw features. See the
+[physics loss contract](docs/STRATEGY_CONTRACT.md#additive-supervised-physics-losses).
+
 For your own ROOT files, edit the input paths, branch names and output paths in
 the examples. Use a new run directory and trusted configs and model artifacts.
 

@@ -72,6 +72,28 @@ class CWoLaStrategy(Strategy):
         return F.cross_entropy(logits, target)
 
 
+class BackgroundMoment(Strategy):
+    """Penalize the weighted linear dependence of signal score on one observable."""
+
+    def compute_loss(self, model, batch, *, generator=None):
+        columns = batch['auxiliary_columns']
+        if len(columns) != 1:
+            raise ValueError('background_moment needs exactly one auxiliary column')
+        pos = batch['pos_class']
+        keep = (batch['targets'] != pos) & (batch['event_weights'] > 0)
+        score = batch['predictions'][keep, pos].double()
+        if len(score) < 2:
+            return score.sum() * 0
+        w = batch['event_weights'][keep].double()
+        w = w / w.sum()
+        x = next(iter(columns.values()))[keep].double()
+        x = x - (w*x).sum()
+        variance = (w*x.square()).sum()
+        if variance == 0:
+            return score.sum() * 0
+        return (w*x*(score - (w*score).sum())).sum().square() / variance
+
+
 class MaskedPretrainStrategy(Strategy):
     def __init__(self, mask_ratio=0.25):
         if not _valid_ratio(mask_ratio):
@@ -100,6 +122,7 @@ class MaskedPretrainStrategy(Strategy):
 
 
 _REGISTRY = {
+    "background_moment": (BackgroundMoment, {}),
     "supervised": (SupervisedStrategy, {"task": _valid_task}),
     "cwola": (CWoLaStrategy, {}),
     "masked_pretrain": (MaskedPretrainStrategy, {"mask_ratio": _valid_ratio}),
