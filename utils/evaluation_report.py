@@ -7,6 +7,7 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.collections import PolyCollection
 
 
 def _number(value):
@@ -92,6 +93,31 @@ def _figure(key, pairs):
     return fig
 
 
+def _efficiency_map(title, summaries, definitions):
+    fig, axes = plt.subplots(1, 2, figsize=(11.7, 5.6), layout='constrained')
+    fig.suptitle(title, fontweight='bold')
+    for ax, category in zip(axes, ('signal','background')):
+        stats = summaries[category]
+        x, y = stats['axes']
+        xe, ye = definitions[x]['bins'], definitions[y]['bins']
+        polygons, values = [], []
+        for cell in stats['cells']:
+            if cell['efficiency'] is None:
+                continue
+            i, j = cell['index']
+            polygons.append([(xe[i],ye[j]),(xe[i+1],ye[j]),(xe[i+1],ye[j+1]),(xe[i],ye[j+1])])
+            values.append(cell['efficiency'])
+        mesh = PolyCollection(polygons, array=values, cmap='viridis', clim=(0,1))
+        ax.add_collection(mesh)
+        ax.set(xlim=(xe[0],xe[-1]), ylim=(ye[0],ye[-1]), xlabel=x, ylabel=y,
+               title=f"{category.capitalize()}   |   mean {_number(stats['efficiency'])}   |   "
+                     f"max relative deviation {_number(stats['max_relative_deviation'])}")
+    fig.colorbar(mesh, ax=axes, label='Selection efficiency')
+    fig.supxlabel('White: no positive denominator. Deviations are descriptive, not significance estimates.',
+                  fontsize=9)
+    return fig
+
+
 def write_report(directory, report):
     """Write strict JSON, complete CSV tables, and grouped PDF/PNG summaries."""
     directory = Path(directory)
@@ -105,13 +131,14 @@ def write_report(directory, report):
     scans = []
     for model, point in report['working_points'].items():
         scan = point['scan']
-        keys = ('threshold', 'signal_efficiency', 'background_efficiency', 'value')
+        keys = tuple(scan)
         if len({len(scan[key]) for key in keys}) != 1:
             raise ValueError(f'inconsistent scan lengths for {model}')
         scans.extend(dict(model=model, objective=point['objective'], **dict(zip(keys, values)))
                      for values in zip(*(scan[key] for key in keys)))
     _csv(directory / 'scan.csv', scans,
-         ['model', 'objective', 'threshold', 'signal_efficiency', 'background_efficiency', 'value'])
+         ['model', 'objective', 'threshold', 'signal_efficiency', 'background_efficiency', 'value',
+          'background_neff'])
     groups = {}
     for row, detail in zip(rows, details):
         groups.setdefault(tuple(row[key] for key in ('sample', 'region', 'weight')), []).append((row, detail))
@@ -126,3 +153,12 @@ def write_report(directory, report):
             if key == preview:
                 fig.savefig(directory / 'report.png', dpi=150)
             plt.close(fig)
+            for row, detail in pairs:
+                if row['signed'] or row['kind']=='preselection':
+                    continue
+                for name, summaries in detail.get('joint',{}).items():
+                    if len(summaries['signal']['axes']) == 2:
+                        title = ' / '.join((*key, row['selection'], name))
+                        fig = _efficiency_map(title, summaries, report['config']['observables'])
+                        pdf.savefig(fig)
+                        plt.close(fig)

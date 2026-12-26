@@ -65,11 +65,32 @@ def _fom(objective, se, s, b, a, rel):
             # Profile-likelihood counting experiment with t = sigma_b^2 / b.
             t = np.longdouble(rel) ** 2 * b
             term = (1 + r) * np.log1p(r / (1 + t + t * r)) - np.log1p(t * r / (1 + t)) / t
-            z2 = np.where(r < 1e-5, s * r / (1 + t), 2 * b * term)
+            u = t / (1 + t)
+            series = 1 - (1 + u)*r/3 + (1 + u + u*u)*r*r/6
+            z2 = np.where(r < 1e-5, s * r * series / (1 + t), 2 * b * term)
         return np.where(b > 0, np.sqrt(np.maximum(z2, 0)), np.nan)
 
 
-def scan_working_points(signal, scores, weights, spec, *, expected_yields=None):
+def _background_support(w, ends, groups):
+    """Effective independent background events at each inclusive score cut."""
+    increments = w*w
+    if groups is not None:
+        # Adding w to an event with previous weight v adds w^2 + 2vw to SumW2.
+        rows = np.flatnonzero(w)
+        rows = rows[np.argsort(groups[rows], kind='stable')]
+        repeated = np.flatnonzero(np.diff(groups[rows]) == 0) + 1
+        for i in repeated:
+            if i == 1 or groups[rows[i-1]] != groups[rows[i-2]]:
+                previous = w[rows[i-1]]
+            increments[rows[i]] += 2 * previous * w[rows[i]]
+            previous += w[rows[i]]
+    total = np.cumsum(w)[ends]
+    variance = np.cumsum(increments)[ends]
+    neff = np.divide(total**2, variance, out=np.zeros_like(total), where=variance>0)
+    return np.r_[0., neff].astype(float)
+
+
+def scan_working_points(signal, scores, weights, spec, *, expected_yields=None, groups=None):
     """Scan tied scores together, using score >= threshold and development data only.
 
     Target objectives require a target in [0, 1]. Ties between optimal points
@@ -84,8 +105,13 @@ def scan_working_points(signal, scores, weights, spec, *, expected_yields=None):
         "asimov": set(), "asimov_sys": {"background_relative_uncertainty"},
         "fixed": {"threshold"},
     }
-    if not isinstance(objective, str) or objective not in required or set(spec) != {"objective"} | required[objective]:
+    foms = {"s_over_sqrt_sb", "s_over_sqrt_b", "punzi", "asimov", "asimov_sys"}
+    if not isinstance(objective, str) or objective not in required:
+        raise ValueError('invalid objective')
+    optional = {'min_background_neff'} if objective in foms else set()
+    if set(spec) - optional != {"objective"} | required[objective]:
         raise ValueError("invalid objective or spec fields")
+    minimum = _number(spec.get('min_background_neff', 0), 'min_background_neff', 0)
     signal = np.asarray(signal)
     scores = np.asarray(scores)
     weights = np.asarray(weights)
@@ -102,7 +128,6 @@ def scan_working_points(signal, scores, weights, spec, *, expected_yields=None):
         raise ValueError("both classes must have positive finite weight")
     if expected_yields is not None:
         _yields(expected_yields)
-    foms = {"s_over_sqrt_sb", "s_over_sqrt_b", "punzi", "asimov", "asimov_sys"}
     if objective in foms and expected_yields is None:
         raise ValueError("expected_yields is required for FOM objectives")
     a = _number(spec["a"], "a", 0) if objective == "punzi" else 3.
@@ -115,16 +140,24 @@ def scan_working_points(signal, scores, weights, spec, *, expected_yields=None):
         raise ValueError("cannot represent an empty cut above maximum score")
     thresholds = np.r_[empty, sorted_scores[ends]]
     se = np.r_[0., np.cumsum(np.where(sig, w, 0))[ends] / sw]
-    be = np.r_[0., np.cumsum(np.where(~sig, w, 0))[ends] / bw]
+    background = np.where(~sig, w, 0)
+    be = np.r_[0., np.cumsum(background)[ends] / bw]
+    if groups is not None:
+        groups = np.asarray(groups)
+        if groups.shape != signal.shape or groups.dtype.kind not in 'iu':
+            raise ValueError('groups must be aligned integer event IDs')
+        groups = groups[order]
+    support = _background_support(background, ends, groups)
     se = np.minimum(se, 1.)
     be = np.minimum(be, 1.)
     if objective in foms:
         s0, b0 = _yields(expected_yields)
         result = _fom(objective, se, se*s0, be*b0, a, rel).astype(float)
         result[~np.isfinite(result)] = np.nan
-        if np.isnan(result).all():
-            raise ValueError("objective is undefined at every working point")
-        index = int(np.nanargmax(result))
+        eligible = np.isfinite(result) & (support >= minimum)
+        if not eligible.any():
+            raise ValueError('no defined objective meets min_background_neff')
+        index = int(np.argmax(np.where(eligible, result, -np.inf)))
         values = [None if math.isnan(x) else x for x in result.tolist()]
     elif objective == "fixed":
         threshold = _number(spec["threshold"], "threshold")
@@ -144,6 +177,7 @@ def scan_working_points(signal, scores, weights, spec, *, expected_yields=None):
     return {"threshold": threshold if objective == "fixed" else float(thresholds[index]),
             "objective": objective, "signal_efficiency": float(se[index]),
             "background_efficiency": float(be[index]),
-            "value": values[index],
+            "value": values[index], "background_neff": float(support[index]),
             "scan": {"threshold": thresholds.tolist(), "signal_efficiency": [float(x) for x in se],
-                     "background_efficiency": [float(x) for x in be], "value": values}}
+                     "background_efficiency": [float(x) for x in be], "value": values,
+                     "background_neff": support.tolist()}}

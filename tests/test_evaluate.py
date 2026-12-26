@@ -79,6 +79,31 @@ class ExternalScores(unittest.TestCase):
             if row['region']!='all':
                 self.assertNotIn('expected_signal',row)
 
+    def test_joint_distortion_invisible_to_marginals(self):
+        # Both projections are flat, but the off-diagonal signal is lost.
+        path = self.base/'grid.root'
+        with uproot.create(path) as f:
+            f.mktree('Events',dict(label=np.repeat([1,0],4), event=np.arange(8),
+                u=np.tile([0.,0.,1.,1.],2), v=np.tile([0.,1.,0.,1.],2),
+                score=np.array([1,0,0,1,1,1,1,1]), w=np.array([1,1,1,1,1,1,1,-1])))
+        cfg = dict(self.config, development=[],samples={'grid':[str(path)]},cuts={},
+            models={'A':dict(score='score',working_point=dict(objective='fixed',threshold=.5))},
+            weights={'nominal':'1','signed':'w'},strata=[],bootstrap_reps=0,
+            observables={k:dict(column=k,bins=[0,.5,1]) for k in ('u','v')},
+            joint_observables={'uv':['u','v']})
+        r = run_evaluation(cfg)
+        nominal,signed = r['details'][-2:]
+        for axis in ('u','v'):
+            bins = nominal['distributions'][axis]['signal']['bins']
+            self.assertEqual([b['retention'] for b in bins],[.5,.5])
+        grid = nominal['joint']['uv']
+        self.assertEqual([c['efficiency'] for c in grid['signal']['cells']], [1,0,0,1])
+        self.assertEqual(grid['signal']['max_relative_deviation'],1.)
+        self.assertEqual(grid['background']['max_relative_deviation'],0.)
+        self.assertEqual(grid['signal']['outside'],0)
+        self.assertIsNone(signed['joint']['uv']['signal']['efficiency'])
+        self.assertTrue(all(c['efficiency'] is None for c in signed['joint']['uv']['signal']['cells']))
+
     def test_leakage_and_missing_calibration(self):
         for extra,reason in [({'development':[]},'require development'),
                              ({'samples':{'copy':self.config['development']}},'duplicate ROOT'),

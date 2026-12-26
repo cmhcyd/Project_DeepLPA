@@ -18,11 +18,15 @@ The evaluator never joins independent files by row number.
   "cuts": {"loose": "x > 0", "baseline": "y > 0.5"},
   "models": {
     "BDT": {"score": "bdt", "working_point": {"objective": "signal_efficiency", "target": 0.7}},
-    "NN": {"score": "nn", "working_point": {"objective": "asimov_sys", "background_relative_uncertainty": 0.1}}
+    "NN": {"score": "nn", "working_point": {"objective": "asimov_sys", "background_relative_uncertainty": 0.1, "min_background_neff": 5}}
   },
   "expected_yields": {"signal": 100, "background": 1000},
   "regions": {"window": "(mass >= 0.2) & (mass < 0.6)"},
-  "observables": {"mass": {"column": "mass", "bins": [0, 0.2, 0.4, 0.6, 0.8, 1]}},
+  "observables": {
+    "mass": {"column": "mass", "bins": [0, 0.2, 0.4, 0.6, 0.8, 1]},
+    "cosine": {"column": "angle", "bins": [-1, -0.5, 0, 0.5, 1]}
+  },
+  "joint_observables": {"phase space": ["mass", "cosine"]},
   "strata": ["period"],
   "bootstrap_reps": 500,
   "seed": 23,
@@ -62,11 +66,21 @@ rejection `target`. Both use fractions in [0,1]. Other scan objectives are
 (add `background_relative_uncertainty`). Equal optima use the highest threshold.
 Undefined points are excluded. S/sqrt(B) and Asimov are undefined at zero B.
 
+For FOM scans, `min_background_neff` optionally excludes points with too little
+development MC support. The default is zero; 5 above is illustrative, not a
+universal validity criterion. Choose it before looking at held-out results.
+For each threshold the scan reports `(sum W)^2 / sum W^2`, with `W` the sum
+of passing background weights per event. Empty support is recorded as zero.
+Every trial remains in the scan; if none qualify, optimization fails rather
+than silently relaxing the requirement. This is not the expected background B.
+
 Supply explicit preselection `expected_yields` for discovery objectives.
 For the full sample, S and B are those yields multiplied by their respective
 efficiencies. Punzi uses signal efficiency divided by `a/2 + sqrt(B)`; the
 default reporting `a` is 3. The systematic Asimov counting formula uses
-`sigma_B = background_relative_uncertainty * B`. Use common FOM parameters
+`sigma_B = background_relative_uncertainty * B`. This is the asymptotic
+on/off Poisson profile likelihood, not an exact small-sample p-value.
+Use common FOM parameters
 for all comparisons. The same preselection yields are assumed for each sample
 and hypothesis; no such normalization is inferred for subregions. Reported
 purity is the weighted sample fraction, not a projected purity.
@@ -76,6 +90,19 @@ For each model the paired difference is model minus baseline: sum contributions
 within an event **before** squaring for the variance. Bootstrap intervals use
 shared event draws across hypotheses within a scope at frozen thresholds.
 
+## Joint efficiency diagnostics
+
+`joint_observables` combines at least two distinct named axes from `observables`.
+Only occupied cells are stored, with zero-based indices in the configured order.
+Every bin is left-closed and right-open except for the final inclusive edge.
+`outside` counts entries with any nonfinite or out-of-range coordinate.
+The reference efficiency is the ratio of weighted sums **inside the grid**.
+`max_relative_deviation` is the largest absolute deviation of a cell efficiency
+divided by this reference from one. It is undefined for zero reference efficiency.
+Cells without a positive denominator and signed variants carry no probability.
+The cell error is the paired event-cluster estimate; there is no simultaneous
+confidence band. Check cell counts before interpreting a large deviation.
+
 ## Outputs
 
 - `report.json`: input fingerprints, configuration, locked working points,
@@ -83,5 +110,7 @@ shared event draws across hypotheses within a scope at frozen thresholds.
   and optional before/after distributions with flow and invalid-value bins.
 - `cutflow.csv`: per-selection counts, weighted yields, step and cumulative
   efficiencies, FOMs and paired deltas. `scan.csv`: development scan only.
-- `report.pdf`: a page per sample, region and weight. `report.png`: first
+- `report.pdf`: a summary per sample, region and weight plus two-axis efficiency
+  maps for unsigned cuts and models. Higher-dimensional grids are in JSON.
+  `report.png`: first
   nonnegative group, or the first signed group if all weights are signed.

@@ -20,6 +20,8 @@ def compare_selections(values, bins, before, after, *, weights=None, event_keys=
     index = np.searchsorted(edges, x, side='right')-1
     index[x == edges[-1]] = len(edges)-2
     index[~np.isfinite(x)] = len(edges)
+    signed_bins = set(index[(a|b) & (w < 0)])
+    nonnested_bins = set(index[b & ~a])
     grouped = defaultdict(lambda: (defaultdict(list), defaultdict(list)))
     for i in np.flatnonzero(a|b):
         key = keys[i]
@@ -40,9 +42,8 @@ def compare_selections(values, bins, before, after, *, weights=None, event_keys=
         events = left.keys() | right.keys()
         joined = [(math.fsum(left.get(k,())), math.fsum(right.get(k,()))) for k in events]
         variance = math.fsum((v-u)**2 for u,v in joined)
-        chosen = (index==j) & (a|b)
-        signed_bin = signed or bool((w[chosen]<0).any())
-        nested = not (chosen & b & ~a).any()
+        signed_bin = signed or j in signed_bins
+        nested = j not in nonnested_bins
         denominator = first['sumw']
         ratio = error = None
         if denominator > 0 and not signed_bin and nested:
@@ -55,6 +56,36 @@ def compare_selections(values, bins, before, after, *, weights=None, event_keys=
     n = len(edges)-1
     return dict(edges=edges.tolist(), bins=[pair(i) for i in range(n)],
                 underflow=pair(-1), overflow=pair(n), invalid=pair(n+1))
+
+
+def joint_efficiency(axes, values, definitions, before, selected, weights, groups, signed):
+    """Sparse grid, using the same clustered uncertainties as the 1D summaries."""
+    indices = []
+    inside = before.copy()
+    for axis in axes:
+        x = values[axis]
+        edges = np.asarray(definitions[axis]['bins'], dtype=float)
+        index = np.searchsorted(edges, x, side='right') - 1
+        index[x == edges[-1]] = len(edges)-2
+        inside &= np.isfinite(x) & (index >= 0) & (index < len(edges)-1)
+        indices.append(index)
+    coords, inverse = np.unique(np.column_stack(indices)[inside], axis=0, return_inverse=True)
+    cells = []
+    average = deviation = None
+    if len(coords):
+        stats = compare_selections(inverse.reshape(-1), np.arange(len(coords)+1),
+                                   np.ones(inside.sum(),bool), selected[inside], weights=weights[inside],
+                                   event_keys=groups[inside], signed=signed)
+        total = math.fsum(weights[inside])
+        if not signed and total > 0:
+            average = math.fsum(weights[inside & selected]) / total
+        for coord, cell in zip(coords.tolist(), stats['bins']):
+            cells.append(dict(index=coord, before=cell['before'], after=cell['after'],
+                              efficiency=cell['retention'], error=cell['retention_error']))
+        if average:
+            deviation = max(abs(c['efficiency']/average - 1) for c in cells if c['efficiency'] is not None)
+    return dict(axes=axes, cells=cells, outside=int((before & ~inside).sum()),
+                efficiency=average, max_relative_deviation=deviation)
 
 
 def weighted_histogram(values, bins, *, weights=None, event_keys=None):

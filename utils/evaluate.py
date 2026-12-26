@@ -9,7 +9,7 @@ import uproot
 
 from .event_weights import _vector, constant_per_event, group_ids, max_per_event
 from .expressions import evaluate_selection, extract_expression_variables, selection_variables
-from .weighted import compare_selections, evaluate_weights
+from .weighted import compare_selections, evaluate_weights, joint_efficiency
 from .working_points import physics_metrics, scan_working_points
 
 
@@ -20,7 +20,8 @@ def _rule(value):
 def _config(config):
     defaults = dict(tree_name='Events', pos_class=1, cuts={}, models={}, weights={'nominal':'1'},
                     regions={}, strata=[], group_by=[], evaluation_unit='candidate',
-                    development=[], bootstrap_reps=0, seed=0, expected_yields=None, observables={})
+                    development=[], bootstrap_reps=0, seed=0, expected_yields=None, observables={},
+                    joint_observables={})
     required = {'samples','target','run_dir'}
     if not isinstance(config, dict) or required-config.keys() or config.keys()-defaults.keys()-required:
         raise ValueError('unknown or missing evaluation keys')
@@ -34,7 +35,7 @@ def _config(config):
         if (not isinstance(names,list) or any(not isinstance(n,str) or not n for n in names)
                 or len(set(names)) != len(names)):
             raise ValueError(f'invalid {key}')
-    for key in ('samples','weights','models','regions','cuts','observables'):
+    for key in ('samples','weights','models','regions','cuts','observables','joint_observables'):
         if not isinstance(cfg[key],dict) or any(not isinstance(k,str) or not k.strip() for k in cfg[key]):
             raise ValueError(f'expected named {key}')
     if not cfg['samples'] or not (cfg['cuts'] or cfg['models']) or 'nominal' not in cfg['weights']:
@@ -52,6 +53,11 @@ def _config(config):
     for item in cfg['observables'].values():
         if not isinstance(item,dict) or set(item) != {'column','bins'} or not isinstance(item['column'],str):
             raise ValueError('observables require column and bins')
+    for axes in cfg['joint_observables'].values():
+        if (not isinstance(axes,list) or len(axes)<2 or
+                any(not isinstance(k,str) or k not in cfg['observables'] for k in axes) or
+                len(set(axes))!=len(axes)):
+            raise ValueError('joint_observables requires distinct configured observable names')
     for model in cfg['models'].values():
         if not isinstance(model,dict) or set(model) != {'score','working_point'}:
             raise ValueError('models require score and working_point')
@@ -177,6 +183,11 @@ def _record(report, sample, region, view, signed):
                     d['distributions'][key] = {category:compare_selections(
                         values,bins,scope,scope & mask,weights=weights[variant],event_keys=groups,
                         signed=d['signed']) for category,scope in [('signal',signal),('background',~signal)]}
+            if cfg['joint_observables']:
+                d['joint'] = {name: {category:joint_efficiency(
+                    axes,observables,cfg['observables'],scope,mask,weights[variant],groups,d['signed'])
+                    for category,scope in [('signal',signal),('background',~signal)]}
+                    for name,axes in cfg['joint_observables'].items()}
             row = dict(sample=sample,region=region,weight=variant,selection=name,kind=kind,
                        threshold=points[name]['threshold'] if kind=='model' else None)
             row.update({k:d[k] for k in ('signed','signal_efficiency','background_efficiency','purity','auc')})
@@ -222,16 +233,17 @@ def run_evaluation(config):
     if cfg['development']:
         cols = _read(cfg,'development',cfg['development'],report,seen)
         development.update(zip(*(cols[k].tolist() for k in cfg['group_by'])))
-        signal,_,weights,scores,_,_ = _view(cfg,cols,np.ones(len(cols[cfg['target']]),bool),dev=True)
+        signal,groups,weights,scores,_,_ = _view(cfg,cols,np.ones(len(cols[cfg['target']]),bool),dev=True)
     for name, model in cfg['models'].items():
         spec = model['working_point']
         if cfg['development']:
             point = scan_working_points(signal,scores[name],weights['nominal'],spec,
-                                        expected_yields=cfg['expected_yields'])
+                                        expected_yields=cfg['expected_yields'],
+                                        groups=groups if cfg['evaluation_unit']=='candidate' else None)
         else:
             if set(spec)!={'objective','threshold'} or type(spec['threshold']) not in (float,int):
                 raise ValueError('fixed working point requires a numeric threshold')
-            point = dict(**spec,scan=dict(threshold=[],signal_efficiency=[],background_efficiency=[],value=[]))
+            point = dict(**spec,scan=dict(threshold=[],signal_efficiency=[],background_efficiency=[],value=[],background_neff=[]))
         report['working_points'][name] = point
     for sample,files in cfg['samples'].items():
         cols = _read(cfg,sample,files,report,seen)

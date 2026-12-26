@@ -1,5 +1,6 @@
 import json
 import math
+from decimal import Decimal, localcontext
 import unittest
 
 from utils.working_points import physics_metrics, scan_working_points
@@ -71,6 +72,44 @@ class WorkingPointsTest(unittest.TestCase):
         self.assertEqual(result['threshold'], 2.)
         result = scan_working_points(signal, scores, weights, {'objective': 'background_rejection', 'target': 1.})
         self.assertEqual(result['threshold'], 4.)
+
+    def test_independent_poisson_profile(self):
+        # Direct on/off likelihood under the best fit and the no-signal fit.
+        with localcontext() as ctx:
+            ctx.prec = 75
+            for b in (Decimal('0.2'), Decimal('1e3'), Decimal('1e7')):
+                for ratio in ('1e-10', '9e-6', '1e-5', '0.8', '30'):
+                    s = b * Decimal(ratio)
+                    n = s + b
+                    for frac in ('0.0001', '0.1', '1.0'):
+                        control = 1 / Decimal(frac)**2
+                        tau = control / b
+                        null = (n + control) / (1 + tau)
+                        q = 2*(n*(n/null).ln() + control*(control/(tau*null)).ln())
+                        known = 2*(n*(n/b).ln() - s)
+                        m = physics_metrics(1., 1., dict(signal=float(s),background=float(b)),
+                                            background_relative_uncertainty=float(frac))
+                        self.assertTrue(math.isclose(m['asimov'],float(known.sqrt()),rel_tol=1e-9))
+                        self.assertTrue(math.isclose(m['asimov_sys'],float(q.sqrt()),rel_tol=1e-9))
+
+    def test_sparse_background_guard_counts_events_not_candidates(self):
+        labels = [True]*5 + [False]*11
+        scores = [.99,.98,.97,.6,.59,.996,.97]+[.61]*3+[.1]*6
+        weights = [1.]*5+[.5,.5]+[1.]*9
+        groups = [0,1,2,3,4,5,5]+list(range(6,15))
+        def point(minimum):
+            return scan_working_points(labels,scores,weights,
+                {'objective':'s_over_sqrt_b','min_background_neff':minimum},
+                groups=groups,expected_yields={'signal':10,'background':100})
+        loose = point(0)
+        self.assertEqual((loose['threshold'],loose['background_neff']),(.97,1.))
+        guarded = point(2)
+        self.assertEqual((guarded['threshold'],guarded['background_neff']),(.59,4.))
+        self.assertEqual(guarded['scan'], loose['scan'])
+        with self.assertRaisesRegex(ValueError,'min_background_neff'):
+            point(11)
+        with self.assertRaises(ValueError):
+            point(-1)
 
     def test_vector_foms_match_scalar(self):
         yields = {'signal': 20., 'background': 16.}
