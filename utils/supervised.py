@@ -25,7 +25,9 @@ from .decorrelation import disco_loss
 from .expressions import evaluate_selection, selection_variables, evaluate_expression, extract_expression_variables
 from .weighted import compare_selections
 from .preprocessing import (apply_masked_scaler, derive_features, derived_dependencies,
-                            fit_masked_scaler, valid_values)
+                            fit_masked_scaler, valid_values, validate_encoding,
+                            fit_encoding, apply_encoding)
+from .model_selection import validate_model_selection, selection_loss
 
 
 def _options(obj, defaults, required=()):
@@ -52,7 +54,9 @@ def validate_config(config):
     json.dumps(config, allow_nan=False)
     if ('working_point' in config and 'threshold' in config) or ('seed' in config and 'seeds' in config):
         raise ValueError('conflicting working_point/threshold or seed/seeds')
-    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping'}
+    optional = set(config) & {'seeds','working_point','threshold','diagnostics', 'optimizer', 'scheduler', 'early_stopping', 'encoding', 'model_selection', 'profile_features'}
+    if type(config.get('profile_features', False)) is not bool:
+        raise ValueError('profile_features must be boolean')
     cfg = _options(deepcopy(config), dict(tree_name='Tree1', pos_class=1, num_classes=2, group_by=[],
         split_seed=42, seed=42, val_ratio=.2, model_class='model.MLP.MLP', model_args={},
         loss_class='torch.nn.CrossEntropyLoss', loss_args={}, batch_size=64, epochs=10, lr=.001,
@@ -82,6 +86,8 @@ def validate_config(config):
     if type(cfg['lr']) not in (int, float) or cfg['lr'] <= 0 or type(cfg['val_ratio']) not in (int, float) or not 0 < cfg['val_ratio'] < 1:
         raise ValueError('invalid lr or val_ratio')
     _training_controls(cfg)
+    if 'encoding' in cfg: cfg['encoding'] = validate_encoding(cfg['encoding'])
+    if 'model_selection' in cfg: cfg['model_selection'] = validate_model_selection(cfg['model_selection'])
     if not isinstance(cfg['missing_sentinels'], list) or any(type(v) not in (float,int) for v in cfg['missing_sentinels']):
         raise ValueError('missing_sentinels must be numeric')
     disco_defaults = {'protected': [], 'subset': cfg['pos_class'], 'lambda': 0.,
@@ -112,6 +118,11 @@ def validate_config(config):
         for key in _names([mapping['source'], mapping['tag']]):
             if key not in audit['group_by']: audit['group_by'].append(key)
     blocked = {cfg['target'], *cfg['group_by'], *d['protected'], *audit['group_by']}
+    region = cfg.get('model_selection', {}).get('region')
+    if region:
+        if region['column'] in {cfg['target'], *cfg['group_by'], *audit['group_by']}:
+            raise ValueError('model selection region cannot use target or group keys')
+        blocked.add(region['column'])
     deps = derived_dependencies(cfg['derived'])
     raw = set(cfg['features'])-deps.keys()
     for sources in deps.values(): raw.update(sources)
@@ -156,7 +167,9 @@ def _read(cfg):
         for spec in diag['regions'].values(): diagnostics.update(selection_variables(spec))
         if diag['before'] is not None: diagnostics.update(selection_variables(diag['before']))
     protected = set(cfg['disco']['protected']) if cfg['disco']['lambda'] else set()
-    parts = {k: [] for k in keys | diagnostics | protected | train_keys}
+    region = cfg.get('model_selection', {}).get('region')
+    selection_keys = {region['column']} if region else set()
+    parts = {k: [] for k in keys | diagnostics | protected | train_keys | selection_keys}
     train_parts = {k: [] for k in train_keys}
     files, roles, entries, file_ids = [], [], [], []
     fingerprints = []
@@ -175,6 +188,7 @@ def _read(cfg):
                 n = tree.num_entries
                 required = keys.copy()
                 if role == 'train': required.update(protected | train_keys)
+                if role == 'validation' or (role == 'train' and not cfg['data']['validation']): required.update(selection_keys)
                 if role in requested: required.update(diagnostics)
                 for k in required:
                     if k not in tree: raise ValueError(f'missing column {k} in {path}')
@@ -189,7 +203,7 @@ def _read(cfg):
             entries.append(np.arange(n)); file_ids.append(np.full(n,len(files)))
             files.append(str(path)); roles.append(np.full(n, role, dtype='U10'))
     cols = {}
-    for k in keys | diagnostics | protected:
+    for k in keys | diagnostics | protected | selection_keys:
         chunks = parts[k]
         if not chunks: raise ValueError(f'no input for required column {k}')
         present = dict(chunks)
@@ -371,11 +385,11 @@ def _construct(cls, options, **dimensions):
     return cls(**dimensions, **options)
 
 
-def _model(cfg, import_class):
+def _model(cfg, import_class, in_dim=None):
     args = cfg['model_args']
     if cfg['model_class'] == 'model.MLP.MLP' and isinstance(args, dict):
         args = {'hidden_dim':32, **args}
-    return _construct(import_class(cfg['model_class']), args, in_dim=len(cfg['features']),
+    return _construct(import_class(cfg['model_class']), args, in_dim=in_dim if in_dim is not None else len(cfg['features']),
                       num_classes=cfg['num_classes'], task='classification')
 
 
@@ -428,7 +442,7 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
     train, val = roles == 'train', roles == 'validation'
     seed, device, spec = cfg['seed'], cfg['device'], cfg['disco']
     torch.manual_seed(seed)
-    model = _model(cfg, import_class).to(device)
+    model = _model(cfg, import_class, x.shape[1]).to(device)
     args = deepcopy(cfg['loss_args'])
     if not isinstance(args, dict): raise ValueError('loss_args must be an object')
     if 'weight' in args:
@@ -449,6 +463,13 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
     optimizer, scheduler = _training_controls(cfg, model.parameters())
     history, best = [], float('inf')
     early, reference, stale = cfg.get('early_stopping'), float('inf'), 0
+    selection = cfg.get('model_selection')
+    selected_val = np.ones(val.sum(), dtype=bool)
+    if selection and selection.get('region'):
+        region = selection['region']
+        values = cols[region['column']][val]
+        selected_val = np.asarray(valid_values(values, cfg['missing_sentinels']) &
+                                  (values >= region['low']) & (values < region['high']), dtype=bool)
     stop_reason = 'epoch_budget'
     for epoch in range(cfg['epochs']):
         batches = list(torch.randperm(n, generator=rng).split(size))
@@ -459,20 +480,26 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class):
         logits = _logits(model, x[val], device, size)
         validation = criterion(logits.to(device), torch.tensor(labels[val], dtype=torch.long, device=device)).item()
         if not np.isfinite([loss, validation]).all(): raise ValueError('nonfinite training or validation loss')
+        metric = validation
+        if selection:
+            positive_scores = logits.softmax(1)[:, cfg['pos_class']].numpy()
+            metric = selection_loss(positive_scores[selected_val], labels[val][selected_val], cfg['pos_class'], selection)
+        if not np.isfinite(metric): raise ValueError('nonfinite model selection loss')
         history.append(dict(epoch=epoch+1, loss=loss, accuracy=acc, validation_loss=validation, lr=optimizer.param_groups[0]['lr'],
             classification_loss=penalty.classification_sum/n if penalty else loss,
             penalty_loss=penalty.penalty_sum/n if penalty else 0., penalty_rows=sum(penalty.rows) if penalty else 0,
             penalty_rows_by_group=penalty.rows if penalty else []))
+        if selection: history[-1]['selection_loss'] = metric
         if penalty and penalty.variable_rows:
             history[-1]['penalty_rows_by_variable'] = [row[:] for row in penalty.variable_rows]
-        if validation < best:
-            best, best_epoch = validation, epoch+1
+        if metric < best:
+            best, best_epoch = metric, epoch+1
             torch.save(model.state_dict(), run/'model.pt')
         if scheduler is not None:
             if isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau): scheduler.step(validation)
             else: scheduler.step()
         if early is not None:
-            if validation < reference - early.get('min_delta', 0): reference, stale = validation, 0
+            if metric < reference - early.get('min_delta', 0): reference, stale = metric, 0
             else: stale += 1
             if stale >= early['patience']:
                 stop_reason = 'early_stopping'
@@ -553,11 +580,12 @@ def run_classifier(config, epoch_fn, import_class):
 def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epoch_fn, import_class):
     x, mask = feature_matrix(cfg, cols)
     train = roles == 'train'
-    scaler = fit_masked_scaler(x[train], mask[train], cfg['impute'])
+    labels = cols[cfg['target']]
+    scaler = (fit_encoding(x[train], mask[train], labels[train], cfg['encoding'], impute=cfg['impute'])
+              if 'encoding' in cfg else fit_masked_scaler(x[train], mask[train], cfg['impute']))
     np.savez(run/'scaler.npz', **scaler)
     scaler_sha256 = _sha256(run/'scaler.npz')
-    normalized = apply_masked_scaler(x, mask, scaler)
-    labels = cols[cfg['target']]
+    normalized = apply_encoding(x, mask, scaler) if 'encoding' in cfg else apply_masked_scaler(x, mask, scaler)
     keys = {f'group_{k}':cols[k] for k in cfg['group_by']}
     np.savez(run/'splits.npz', **identity, **keys, source_role=initial, role=roles, target=labels)
     split_sha256 = _sha256(run/'splits.npz')
@@ -575,6 +603,9 @@ def _train_partition(cfg, cols, initial, identity, fingerprints, roles, run, epo
     selected = score >= wp['threshold']
     np.savez(run/'predictions.npz', probabilities=scores, score=score, selected=selected)
     info = dict(ensemble='mean_softmax', members=members, working_point=wp)
+    if cfg.get('profile_features'):
+        from .feature_profile import profile_features
+        info['feature_profile'] = profile_features(x[train], mask[train], cfg['features'])
     if len(members) == 1: info.update(stats)
     info.update(config=cfg, counts=dict(Counter(roles.tolist())), torch_version=torch.__version__)
     info.update(environment=_provenance(), raw_features=_raw_features(cfg), inputs=identity['files'],
@@ -616,8 +647,8 @@ def predict_supervised_members(run_dir, columns, device='cpu'):
     cfg = manifest['config']
     x, mask = feature_matrix(cfg, columns)
     with np.load(run/'scaler.npz') as scaler:
-        x = apply_masked_scaler(x, mask, scaler)
-    model = _model(cfg, import_class).to(device)
+        x = apply_encoding(x, mask, scaler) if 'encoding' in cfg else apply_masked_scaler(x, mask, scaler)
+    model = _model(cfg, import_class, x.shape[1]).to(device)
     predictions = []
     for member in manifest['members']:
         model.load_state_dict(torch.load(run/member['model'], map_location=device, weights_only=True))

@@ -1,6 +1,7 @@
 """Dependency-aware scalar transforms and masked, train-only scaling."""
 import numpy as np
 from .expressions import extract_expression_variables, evaluate_expression
+from .numeric import validate_encoding, fit_encoding, apply_encoding
 
 
 def derived_dependencies(specs):

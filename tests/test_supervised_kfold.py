@@ -115,6 +115,47 @@ class GroupedKFoldTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'too few groups'):
             run_grouped_kfold(self.config, 40)
 
+    def test_adaptive_encoding_is_train_only_and_replayable(self):
+        self.config.update(profile_features=True,
+                           encoding=dict(mode='standard_tree_ple', bins=4, min_samples_leaf=2),
+                           model_selection=dict(metric='background_efficiency', efficiencies=[.5],
+                                                region=dict(column='z', low=-1, high=100)))
+        run_grouped_kfold(self.config, 3)
+        run = Path(self.config['run_dir'])
+        with np.load(run/'oof_predictions.npz') as data:
+            fold = data['fold'].copy()
+        with np.load(run/'fold_0'/'scaler.npz') as data:
+            fitted = {key: data[key].copy() for key in data.files}
+        original_manifest = json.loads((run/'fold_0'/'manifest.json').read_text())
+
+        for part, path in enumerate(self.files):
+            with uproot.open(path) as f:
+                fields = {name: f['Tree1'][name].array(library='np') for name in f['Tree1'].keys()}
+            held = fold[part*60:(part+1)*60] == 0
+            fields['x'][held] += 1.e6
+            with uproot.recreate(path) as f:
+                f['Tree1'] = fields
+
+        self.config['run_dir'] = str(self.root/'adaptive_perturbed')
+        run_grouped_kfold(self.config, 3)
+        other = Path(self.config['run_dir'])/'fold_0'
+        with np.load(other/'scaler.npz') as data:
+            for key, value in fitted.items():
+                np.testing.assert_array_equal(data[key], value, err_msg=f'train-only state changed: {key}')
+        manifest = json.loads((other/'manifest.json').read_text())
+        self.assertEqual(manifest['working_point'], original_manifest['working_point'])
+        self.assertEqual(manifest['feature_profile'], original_manifest['feature_profile'])
+        self.assertEqual(manifest['feature_profile'][0]['valid'], manifest['counts']['train'])
+        for member in manifest['members']:
+            before = torch.load(run/'fold_0'/member['model'], map_location='cpu', weights_only=True)
+            after = torch.load(other/member['model'], map_location='cpu', weights_only=True)
+            torch.testing.assert_close(before, after, rtol=0, atol=0)
+        x = np.concatenate([uproot.open(path)['Tree1']['x'].array(library='np') for path in self.files])
+        with np.load(Path(self.config['run_dir'])/'oof_predictions.npz') as data:
+            held = data['fold'] == 0
+            replay = predict_supervised(other, {'x': x})
+            np.testing.assert_allclose(replay[held], data['probabilities'][held])
+
     def test_fixed_threshold_float_boundaries(self):
         run_grouped_kfold(self.config, 3)
         with np.load(Path(self.config['run_dir'])/'oof_predictions.npz') as data:

@@ -69,8 +69,42 @@ The JSON supervised trainer accepts optional `optimizer` (`name`: `Adam`, `AdamW
 or `SGD`; `args`: native PyTorch arguments except `lr`), `scheduler` (`StepLR` or
 `ReduceLROnPlateau`, with `args`), and `early_stopping` (`patience`, `min_delta`).
 The top-level `lr` is the sole initial learning rate. Defaults remain Adam, no
-scheduler and the full epoch budget. Checkpoints use minimum validation loss;
+scheduler and the full epoch budget. By default checkpoints minimize validation loss;
 the manifest records each epoch's learning rate and each seed's stop reason.
+
+**Optional numerical encoding and checkpoint selection.** Add either or both keys
+to a supervised JSON config. This example uses a generic validation observable;
+omit `region` to evaluate all validation rows.
+
+```json
+{
+  "profile_features": true,
+  "encoding": {"mode": "standard_tree_ple", "bins": 16, "min_samples_leaf": 20},
+  "model_selection": {
+    "metric": "background_efficiency",
+    "efficiencies": [0.45, 0.50, 0.55],
+    "region": {"column": "observable", "low": 0.0, "high": 1.0}
+  }
+}
+```
+
+`standard`, `robust` and `quantile` transform individual columns. `ple` uses
+quantile knots and `tree_ple` uses class labels to place splits. Each interval
+encodes a clipped linear ramp from zero to one. `standard_ple` and
+`standard_tree_ple` concatenate standardized inputs with the ramps. Start with
+few bins on large datasets: dense input memory grows with the number of intervals.
+Only training rows determine each fold's transform; inference reuses `scaler.npz`.
+Set `append_valid_mask` inside `encoding` to distinguish imputed inputs. A padded
+zero is not automatically identifiable as missing. Set `profile_features` to
+record train-only input statistics in the manifest without changing the inputs.
+
+The optional selection metric minimizes mean background acceptance across the
+requested signal efficiencies. For each target it keeps the highest threshold
+that reaches the target, including ties. The half-open region `[low, high)`
+restricts **validation for checkpoint selection only**. It is not an input feature
+or a training cut. Both classes must be present. The final `working_point` is
+calibrated separately, not restricted to this region. Prefer independent
+calibration files when comparing many configurations.
 
 **Validation-only DisCo scan.** Run the synthetic ROOT CPU example with
 `python examples/disco_scan_cpu_demo.py`, or call `utils.disco_scan.run_scan(config)`
