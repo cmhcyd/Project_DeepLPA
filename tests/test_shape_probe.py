@@ -8,10 +8,40 @@ import uproot
 from sklearn.ensemble import ExtraTreesClassifier
 
 from utils.evaluate import _config, run_evaluation
-from utils.shape_probe import fit_probes, score_probes
+from utils.shape_probe import _resample, fit_probes, score_probes
 
 
 class ShapeProbeTest(unittest.TestCase):
+    def test_cluster_bootstrap_against_direct_pairs(self):
+        groups = np.repeat(np.arange(4),2)
+        y = np.array([1,0,0,1,1,1,0,0],bool)
+        w = np.array([1,2,1,2,3,1,1,2],float)
+        s = np.array([3,1,2,2,1,3,2,3])
+        spec = dict(bootstrap_reps=300,permutation_reps=99)
+        result = _resample(y,s,w,groups,spec,42)
+        rng = np.random.default_rng(np.random.SeedSequence(42).spawn(1)[0])
+        values = []
+        for _ in range(300):
+            rows = np.concatenate([np.flatnonzero(groups==k) for k in rng.integers(4,size=4)])
+            a,b = rows[y[rows]],rows[~y[rows]]
+            if len(a) and len(b):
+                wins = sum(w[i]*w[j]*((s[i]>s[j])+.5*(s[i]==s[j])) for i in a for j in b)
+                values.append(wins/(w[a].sum()*w[b].sum()))
+        self.assertEqual(result['bootstrap_valid'],len(values))
+        np.testing.assert_allclose([result['ci95_low'],result['ci95_high']],np.quantile(values,[.025,.975]))
+        self.assertIsNone(result['permutation_p'])
+        self.assertIsNone(_resample(y,s,w,np.arange(8),spec,42)['permutation_p'])
+        self.assertIsNone(_resample(y,s,np.ones(8),groups,spec,42)['permutation_p'])
+
+    def test_two_sided_permutation_and_ties(self):
+        y = np.arange(6)>=3
+        def test(s):
+            return _resample(y,s,np.ones(6),np.arange(6),dict(permutation_reps=4999),3)['permutation_p']
+        # Two of the twenty equally likely assignments give perfect separation.
+        self.assertAlmostEqual(test(y),.1,delta=.02)
+        self.assertEqual(test(y),test(~y))
+        self.assertEqual(test(np.ones(6)),1.)
+
     def test_group_isolation_and_flat_marginals(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp)

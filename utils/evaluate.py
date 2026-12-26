@@ -93,9 +93,14 @@ def _config(config):
             raise ValueError('cuts cannot depend on the target label')
     probe = cfg['shape_probe']
     if probe is not None:
-        if (not cfg['development'] or not isinstance(probe,dict) or set(probe)!={'axes','selections','folds'}
+        options = {'bootstrap_reps','permutation_reps'}
+        if (not cfg['development'] or not isinstance(probe,dict) or set(probe)-options!={'axes','selections','folds'}
                 or type(probe['folds']) is not int or probe['folds']<2):
             raise ValueError('shape_probe needs development, axes, selections and at least two folds')
+        for key in options:
+            count = probe.get(key,0)
+            if type(count) is not int or count < 0:
+                raise ValueError(f'invalid shape_probe {key}')
         for key,choices in [('axes',cfg['observables']),('selections',names[1:])]:
             items = probe[key]
             if (not isinstance(items,list) or not items or any(not isinstance(k,str) or k not in choices for k in items)

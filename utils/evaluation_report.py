@@ -127,14 +127,25 @@ def _probe_figure(sample, rows):
                                        ('auc',.12,'#116779','Held-out ensemble')]:
             value = row[key]
             if value is not None:
+                if key=='auc' and row.get('ci95_low') is not None:
+                    ax.hlines(i+offset,row['ci95_low'],row['ci95_high'],color=color,lw=2)
                 ax.scatter(value,i+offset,color=color,label=label if label not in labels else None)
                 labels.add(label)
-                ax.annotate(f'{value:.3f}',(value,i+offset),xytext=(-8,0) if value>.9 else (8,0),
-                            textcoords='offset points',ha='right' if value>.9 else 'left',va='center',fontsize=8)
+                text = f'{value:.3f}'
+                if key=='auc' and row.get('permutation_p') is not None:
+                    text += f"   p={row['permutation_p']:.3g}"
+                edge = row.get('ci95_high' if value<=.8 else 'ci95_low') if key=='auc' else None
+                ax.annotate(text,(value if edge is None else edge,i+offset),xytext=(-8,0) if value>.8 else (8,0),
+                            textcoords='offset points',ha='right' if value>.8 else 'left',va='center',fontsize=8)
         if row['reason']:
             ax.text(.01,i+.12,row['reason'],fontsize=8,va='center')
+    caption = 'Pass / fail AUC   |   dashed line: chance'
+    if any(r.get('ci95_low') is not None for r in rows):
+        caption += '   |   bars: 95% event bootstrap'
+    if any(r.get('permutation_p') is not None for r in rows):
+        caption += '   |   p: two-sided, unadjusted'
     ax.set(yticks=range(len(rows)),yticklabels=[r['selection']+' / '+r['category'] for r in rows],
-           xlim=(-.015,1.015),ylim=(len(rows)-.5,-.5),xlabel='Pass / fail AUC   |   dashed line: chance',
+           xlim=(-.015,1.015),ylim=(len(rows)-.5,-.5),xlabel=caption,
            title=sample+'   /   Selection dependence on physics coordinates')
     if ax.get_legend_handles_labels()[0]:
         ax.legend(loc='upper center',bbox_to_anchor=(.5,-.18),ncol=2,frameon=False)
@@ -182,7 +193,7 @@ def write_report(directory, report):
                     fig.savefig(directory/'shape_probe.png',dpi=150)
                 plt.close(fig)
                 table.extend(entries)
-            _csv(directory/'shape_probe.csv',table,list(table[0]))
+            _csv(directory/'shape_probe.csv',table,list(dict.fromkeys(k for row in table for k in row)))
         for key, pairs in groups.items():
             fig = _figure(key, pairs)
             pdf.savefig(fig)

@@ -117,7 +117,8 @@ checkerboard selection in the plane. To adapt it, define observables by
     "s23": {"expr": "m23 ** 2", "bins": [0, 0.2, 0.4, 0.6, 0.8, 1]}
   },
   "joint_observables": {"Dalitz": ["s12", "s23"]},
-  "shape_probe": {"axes": ["s12", "s23"], "selections": ["baseline", "NN"], "folds": 4}
+  "shape_probe": {"axes": ["s12", "s23"], "selections": ["baseline", "NN"], "folds": 4,
+                  "bootstrap_reps": 1000, "permutation_reps": 1999}
 }
 ```
 
@@ -145,6 +146,28 @@ Missing pass/fail support yields null rather than an invented AUC. Negative
 nominal development weights are rejected; signed evaluation samples have no
 probe AUC. The optional `shape_probe.csv` and PDF compare the two estimates;
 `shape_probe.png` previews the first sample.
+
+Both resampling counts inside `shape_probe` default to zero and are independent
+of the top-level cut-flow bootstrap. They apply only to held-out samples,
+conditional on the fitted probe and frozen selection, not to training variation.
+
+- `bootstrap_reps`: resample whole eligible events with replacement within
+  each physical class. Keep all their candidates and original nominal weights.
+  `ci95_low` and `ci95_high` are the 2.5% and 97.5% quantiles of valid AUCs.
+  Inspect `bootstrap_valid`: draws missing pass or fail are omitted. No interval
+  is given with fewer than two valid draws or fewer than two events on either
+  side. A degenerate interval at perfect separation is not a coverage guarantee.
+- `permutation_reps`: enable only if pass/fail labels are exchangeable under
+  the null within each class. The test requires one eligible observation per
+  event and equal weights. It shuffles decisions against frozen scores, counts
+  absolute departures from 0.5 at least as large as observed (including ties),
+  and reports `(count + 1)/(reps + 1)`. These are unadjusted two-sided p-values.
+  Do not pool nonexchangeable production periods or select the smallest p-value
+  across many axes, samples or cuts as a discovery test.
+
+The synthetic demo includes a weak alternating 45%/55% pass probability,
+an independent flat control and a deterministic checkerboard. These are
+single seeded checks, not a power or coverage study.
 
 ## Outputs
 
