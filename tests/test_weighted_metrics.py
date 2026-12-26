@@ -57,6 +57,39 @@ class WeightedMetricsTests(unittest.TestCase):
         self.assertLess(a['signal_efficiency']['valid'], 100)
         self.assertNotEqual(first, self.evaluate(weights, bootstrap_reps=100, seed=9))
 
+    def test_roc_origin_and_tied_score_integral(self):
+        for scores in (np.array([.9, .9, .1, .1], 'f4'), np.array([.5]*4)):
+            result = evaluate_weights(np.array([True,False]*2),scores,np.ones(4,bool),
+                                      {'w':[3,1,1,2]}, np.arange(4))['w']
+            roc = result['roc']
+            self.assertGreater(roc['thresholds'][0],max(scores))
+            self.assertFalse(np.any(scores >= roc['thresholds'][0]))
+            self.assertEqual((roc['fpr'][0],roc['tpr'][0]),(0.,0.))
+            area = sum((x1-x0)*(y1+y0)/2 for x0,x1,y0,y1 in zip(
+                roc['fpr'],roc['fpr'][1:],roc['tpr'],roc['tpr'][1:]))
+            self.assertAlmostEqual(area,result['auc'])
+
+    def test_bootstrap_matches_explicit_event_draws(self):
+        weights = {'signed': np.array([2.,-1.,1.,2.,1.,-3.]), 'positive': np.arange(1.,7.)}
+        report = self.evaluate(weights, bootstrap_reps=80, seed=23)
+        draws = np.random.default_rng(23).choice(4, size=(80,4))
+        for name,w in weights.items():
+            yields = []
+            for draw in draws:
+                rows = np.concatenate([np.flatnonzero(self.groups==i) for i in draw])
+                yields.append(w[rows][self.signal[rows] & self.selected[rows]].sum())
+            observed = report[name]['bootstrap']['intervals']['signal_after']
+            np.testing.assert_allclose(observed['interval'], np.percentile(yields,[2.5,97.5]))
+            self.assertEqual(observed['valid'],len(draws))
+
+    def test_signed_cancellation_within_one_event(self):
+        mask = np.ones(3,bool)
+        r = evaluate_weights(mask,np.ones(3),mask,{'w':[1e17,1,-1e17]},
+                             np.zeros(3,int),bootstrap_reps=5)['w']
+        for stats in [r['yields']['signal']['after'], r['histogram'][0]['signal']['before']]:
+            self.assertEqual((stats['sumw'],stats['sumw2'],stats['neff']), (1,1,1))
+        self.assertEqual(r['bootstrap']['intervals']['signal_after']['interval'], [1.,1.])
+
     def test_validation_and_empty(self):
         empty = evaluate_weights(np.array([], dtype=bool), [], np.array([], dtype=bool),
                                  {'w': []}, np.array([], dtype=int), bootstrap_reps=2)

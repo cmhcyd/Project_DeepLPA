@@ -75,7 +75,9 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
     from sklearn.metrics import auc, roc_curve
 
     signal, selected = np.asarray(signal), np.asarray(selected)
-    scores, groups = np.asarray(scores, dtype=float), np.asarray(groups)
+    scores, groups = np.asarray(scores), np.asarray(groups)
+    score_dtype = scores.dtype if scores.dtype.kind == 'f' else np.dtype(float)
+    scores = np.asarray(scores, dtype=float)
     if (signal.ndim != 1 or signal.dtype != bool or selected.shape != signal.shape
             or selected.dtype != bool or scores.shape != signal.shape
             or not np.isfinite(scores).all() or groups.shape != signal.shape
@@ -98,11 +100,22 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
             raise ValueError('weights must map names to aligned finite vectors')
         vectors[name] = w
 
-    def stats(w, mask):
+    def stats(w, mask, collect=None):
         v = w[mask]
-        event = np.bincount(groups[mask], weights=v, minlength=ngroups)
-        total, sumw2 = float(v.sum()), float(event @ event)
-        pos, neg = float(v[v > 0].sum()), float(v[v < 0].sum())
+        ids = groups[mask]
+        event = np.bincount(ids, weights=v, minlength=ngroups)
+        if (v < 0).any():
+            # Signed cancellations must survive both event aggregation and resampling.
+            mixed = np.intersect1d(ids[v < 0], ids[v > 0])
+            if len(mixed):
+                rows = np.flatnonzero(np.isin(ids, mixed))
+                rows = rows[np.argsort(ids[rows])]
+                for chunk in np.split(rows, np.flatnonzero(np.diff(ids[rows]))+1):
+                    event[ids[chunk[0]]] = math.fsum(v[chunk])
+        if collect is not None:
+            collect.append(event)
+        total, sumw2 = math.fsum(v), float(event @ event)
+        pos, neg = math.fsum(v[v > 0]), math.fsum(v[v < 0])
         absolute = pos - neg
         return dict(entries=int(mask.sum()), sumw=total, sumw2=sumw2,
                     neff=total * total / sumw2 if sumw2 > 0 else None,
@@ -131,7 +144,8 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
     reports, event_totals = {}, {}
     for name, w in vectors.items():
         signed = bool((w < 0).any())
-        totals = [stats(w, mask) for mask in masks]
+        contributions = [] if bootstrap_reps else None
+        totals = [stats(w, mask, contributions) for mask in masks]
         report = dict(signed=signed, yields={
             'signal': {'before': totals[0], 'after': totals[1]},
             'background': {'before': totals[2], 'after': totals[3]}},
@@ -146,14 +160,15 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
             report.update(metrics([item['sumw'] for item in totals]))
             if totals[0]['sumw'] > 0 and totals[2]['sumw'] > 0:
                 fpr, tpr, thresholds = roc_curve(signal, scores, sample_weight=w, drop_intermediate=False)
-                finite = np.isfinite(thresholds)
-                report['roc'] = dict(thresholds=thresholds[finite].tolist(),
-                                     fpr=fpr[finite].tolist(), tpr=tpr[finite].tolist())
+                # Keep the no-pass origin even if the highest score is tied.
+                cuts = thresholds.tolist()
+                cuts[0] = (float(np.nextafter(scores.max(), np.inf, dtype=score_dtype))
+                           if scores.max() < np.finfo(score_dtype).max else None)
+                report['roc'] = dict(thresholds=cuts, fpr=fpr.tolist(), tpr=tpr.tolist())
                 report['auc'] = float(auc(fpr, tpr))
         reports[name] = report
         if bootstrap_reps:
-            event_totals[name] = np.column_stack([
-                np.bincount(groups[mask], weights=w[mask], minlength=ngroups) for mask in masks])
+            event_totals[name] = np.column_stack(contributions)
 
     if bootstrap_reps:
         rng = np.random.default_rng(seed)
@@ -161,7 +176,10 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
         for _ in range(bootstrap_reps):
             counts = np.bincount(rng.integers(ngroups, size=ngroups), minlength=ngroups) if ngroups else np.zeros(0)
             for name, events in event_totals.items():
-                totals = counts @ events
+                if reports[name]['signed']:
+                    totals = [math.fsum(counts * column) for column in events.T]
+                else:
+                    totals = counts @ events
                 row = dict(zip(('signal_before', 'signal_after', 'background_before', 'background_after'), totals))
                 if not reports[name]['signed']:
                     row.update(metrics(totals))

@@ -89,11 +89,15 @@ Add `event_weights` to a supervised config. For a synthetic ROOT example, run
 - Each expression reads scalar ROOT branches **only in its role**. An omitted
   role has unit weights, not the weights of another role. Weight branches cannot
   be features or their dependencies. Inference still needs only the features.
-  Calibration uses `working_point.files` or validation positives, never test
-  rows. Omit `calibration` for a fixed threshold.
+  Weight arithmetic uses floating point before multiplication or subtraction,
+  including for integer ROOT branches. Calibration uses `working_point.files`
+  or validation positives, never test rows. Omit `calibration` for a fixed cut.
 - Training, validation and calibration require finite nonnegative weights with
   positive total weight. `mean_one` divides by the role mean after distribution
   (default for training); `none` preserves the scale (default otherwise).
+  Normalization changes the loss scale and plotted weights. Checkpoint and
+  calibration ranks use unnormalized weights so rescaling cannot shift an
+  exact efficiency boundary. Zero-weight scores cannot set the threshold.
   The loss is the minibatch mean of weight times per-row loss, not normalized
   by minibatch weight. With cross-entropy class weights the denominator remains
   the sum of target class weights. Nontrivial loss weighting requires a loss
@@ -111,11 +115,15 @@ Add `event_weights` to a supervised config. For a synthetic ROOT example, run
 - The evaluation role defaults to `test` when supplied, otherwise `validation`;
   a labeled `eval_only` pool can be requested. All weight variants use the
   same frozen cut. `weights.json` includes a score histogram, weighted ROC/AUC,
-  efficiency, selected-sample purity and event-clustered yields. Signed variants
+  efficiency, selected-sample purity and event-clustered yields. ROC points
+  include the no-pass origin; its threshold is the next representable score
+  above the maximum (`null` if there is none). Signed variants
   report yields and statistics only. SumW2 squares the summed contributions of
   each event, and Neff = SumW squared / SumW2 is a diagnostic, not a trial count.
   To report S/sqrt(S+B), add `expected_yields` with `signal` and `background`
   **preselection physical yields** inside `event_weights`, not MC row counts.
+  These yields scale the significance only. `purity` always describes the
+  selected weighted sample, not a projection to a different class mixture.
 - Bootstrap draws resample events jointly across variants at fixed predictions
   and cuts; the report gives pointwise 95% percentile intervals and valid counts.
   Without `group_by` each row is independent. `weights.png` shows the effective

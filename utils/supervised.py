@@ -175,7 +175,9 @@ def _read(cfg):
     region = cfg.get('model_selection', {}).get('region')
     selection_keys = {region['column']} if region else set()
     by_role = ew.input_columns(cfg) if 'event_weights' in cfg else {}
-    columns = (keys | diagnostics | protected | selection_keys).union(*by_role.values())
+    weight_columns = set().union(*by_role.values())
+    weight_only = weight_columns - keys - train_keys - protected - selection_keys - diagnostics
+    columns = keys | diagnostics | protected | selection_keys | weight_columns
     parts = {k: [] for k in columns | train_keys}
     train_parts = {k: [] for k in train_keys}
     files, roles, entries, file_ids = [], [], [], []
@@ -202,8 +204,11 @@ def _read(cfg):
                     if k not in tree: raise ValueError(f'missing column {k} in {path}')
                     col = tree[k].array(library='np')
                     if col.ndim != 1 or col.dtype.kind not in 'iufb': raise ValueError(f'expected scalar numeric {k}')
-                    if parts[k] and np.result_type(parts[k][0][1], col).kind == 'f' and (col.dtype.kind in 'iu' or parts[k][0][1].dtype.kind in 'iu'):
-                        raise ValueError(f'incompatible integer types for {k}')
+                    if parts[k]:
+                        first = parts[k][0][1]
+                        if (k not in weight_only and np.result_type(first, col).kind == 'f'
+                                and (col.dtype.kind in 'iu' or first.dtype.kind in 'iu')):
+                            raise ValueError(f'incompatible integer types for {k}')
                     parts[k].append((len(files), col))
                     if role == 'train' and k in train_keys: train_parts[k].append(col)
             if path.stat().st_ctime_ns != stat.st_ctime_ns:
@@ -497,16 +502,14 @@ def _fit(cfg, x, labels, cols, roles, run, epoch_fn, import_class, weights=None)
     validation_labels = torch.as_tensor(labels[val], dtype=torch.long, device=device)
     if selection:
         metric_labels = labels[val][selected_val]
-        metric_weights = weights['validation'][selected_val] if weights is not None else None
+        metric_weights = weights['selection'][selected_val] if weights is not None else None
         metric_groups = None
         if weights is not None and cfg['event_weights']['evaluation_unit'] == 'event':
             if not selected_val.any(): raise ValueError('empty model selection region')
             ids = ew.group_ids(cfg, cols, val)
             included, metric_groups = np.unique(ids[selected_val], return_inverse=True)
             metric_labels = ew.constant_per_event(labels[val], ids)[included]
-            metric_weights = ew.constant_per_event(weights['validation'], ids)[included]
-            if cfg['event_weights']['weight_distribution'] == 'divide_by_candidate_count':
-                metric_weights *= np.bincount(ids)[included]
+            metric_weights = ew.constant_per_event(weights['selection'], ids)[included]
     stop_reason = 'epoch_budget'
     for epoch in range(cfg['epochs']):
         batches = list(torch.randperm(n, generator=rng).split(size))
@@ -583,7 +586,7 @@ def _diagnostics(cfg, cols, roles, selected):
     cols = {k: v[requested] for k,v in cols.items()}
     roles, selected = roles[requested], selected[requested]
     def vector(name):
-        return np.broadcast_to(evaluate_expression(spec[name], cols), roles.shape)
+        return np.broadcast_to(evaluate_expression(spec[name], cols, float_arithmetic=name=='weight'), roles.shape)
     values, weights = vector('variable'), vector('weight')
     before = np.ones(len(roles), bool) if spec['before'] is None else evaluate_selection(spec['before'], cols)
     groups = {}

@@ -9,7 +9,7 @@ import torch
 from examples.supervised_wp_cpu_demo import sample, write_root
 from main import train_supervised
 from utils.event_weights import classification_loss, evaluation, fit_weights
-from utils.supervised import lock_threshold, predict_supervised, validate_config, verify_supervised_run
+from utils.supervised import _read, lock_threshold, predict_supervised, validate_config, verify_supervised_run
 from utils.supervised_kfold import run_grouped_kfold
 
 
@@ -52,6 +52,42 @@ class EventWeights(unittest.TestCase):
         self.assertEqual(logits.grad[1].abs().sum().item(), 0.)
         with self.assertRaisesRegex(ValueError, 'unreduced'):
             classification_loss(torch.nn.CrossEntropyLoss(), logits, labels, torch.ones(3))
+
+    def test_normalization_preserves_exact_rank(self):
+        cols = {'w': np.array([1., 1., 7., 3.])}
+        roles = np.array(['train', 'train', 'validation', 'validation'])
+        for normalization in ('none', 'mean_one'):
+            role = dict(expression='w', normalization=normalization)
+            cfg = validate_config(dict(self.cfg, working_point={'efficiency':.7},
+                model_selection=dict(metric='background_efficiency', efficiencies=[.7]),
+                event_weights=dict(calibration=role, validation=role)))
+            weights = fit_weights(cfg, cols, roles)
+            np.testing.assert_array_equal(weights['selection'], [7,3])
+            wp = lock_threshold(cfg, np.array([.1,.2,.9,.2]), np.ones(4), roles, weights['calibration'])
+            self.assertEqual((wp['threshold'],wp['achieved_efficiency']), (.9,.7))
+
+    def test_mixed_root_weights_and_integer_arithmetic(self):
+        def source(start, dtype):
+            fields = sample(start, 16)
+            fields.update(w=np.full(16, 300, dtype=dtype), factor=np.full(16, 300, dtype='i2'),
+                          a=np.ones(16, dtype='u4'), b=np.full(16, 2, dtype='u4'))
+            return write_root(self.root/f'{start}.root',fields)
+        cfg = validate_config(dict(self.cfg, data=dict(train=[source(0, 'i2')], test=[source(100,'f8')]),
+            event_weights=dict(train=dict(expression='w*factor', normalization='none'),
+                               evaluation={'nominal':'w', 'signed':'a-b'})))
+        cols, _, roles, _, _ = _read(cfg)
+        roles[8:16] = 'validation'
+        np.testing.assert_array_equal(fit_weights(cfg,cols,roles)['train'], np.full(8,90000.))
+        r, _ = evaluation(cfg,cols,roles=='test',np.ones(16),np.ones(16,bool))
+        self.assertEqual(r['signed']['yields']['signal']['after']['sumw'], -8)
+        self.assertIsNone(r['signed']['auc'])
+        cfg['event_weights']['train']['expression'] = 'a-b'
+        with self.assertRaisesRegex(ValueError, 'missing weight inputs'):
+            fit_weights(cfg, cols, roles)
+        cols, _, roles, _, _ = _read(cfg)
+        roles[8:16] = 'validation'
+        with self.assertRaisesRegex(ValueError, 'nonnegative'):
+            fit_weights(cfg, cols, roles)
 
     def test_reject_bad_roles_and_leakage(self):
         for bad in ({'train':{'expression':'x'}}, {'validation':{'expression':'w', 'normalization':'oops'}},

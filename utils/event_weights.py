@@ -76,8 +76,10 @@ def group_ids(cfg, cols, mask):
 
 
 def _vector(expr, cols, mask):
-    data = {k: np.asarray(cols[k][mask]) for k in extract_expression_variables(expr)}
-    w = np.broadcast_to(evaluate_expression(expr, data), (mask.sum(),)).astype(float)
+    data = {k: cols[k][mask] for k in extract_expression_variables(expr)}
+    if any(np.ma.is_masked(values) for values in data.values()):
+        raise ValueError(f'missing weight inputs for selected role: {expr}')
+    w = np.broadcast_to(evaluate_expression(expr, data, float_arithmetic=True), (mask.sum(),)).astype(float)
     if not len(w) or not np.isfinite(w).all():
         raise ValueError(f'empty sample or nonfinite event weight: {expr}')
     return w
@@ -96,6 +98,13 @@ def _distribute(w, ids):
     return w / np.bincount(ids)[ids]
 
 
+def _normalize(w, spec):
+    if spec['normalization'] == 'none':
+        return w
+    scaled = w / w.max()
+    return scaled / scaled.mean()
+
+
 def fit_weights(cfg, cols, roles):
     spec = cfg['event_weights']
     result = {}
@@ -107,12 +116,14 @@ def fit_weights(cfg, cols, roles):
         w = _vector(spec[role]['expression'], cols, mask)
         if (w < 0).any() or not (w > 0).any():
             raise ValueError(f'{role} weights must be nonnegative with positive sum')
+        # Rank with the original scale: normalization can move a threshold
+        # across an exact cumulative-weight boundary.
+        original = w
         if spec['weight_distribution'] == 'divide_by_candidate_count' and not (role == 'calibration' and spec['evaluation_unit'] == 'event'):
             w = _distribute(w, group_ids(cfg, cols, mask))
-        if spec[role]['normalization'] == 'mean_one':
-            w /= w.max()
-            w /= w.mean()
-        result[role] = w
+        if role == 'validation' and 'model_selection' in cfg:
+            result['selection'] = original if spec['evaluation_unit'] == 'event' else w
+        result[role] = w if role == 'calibration' else _normalize(w, spec[role])
     return result
 
 
@@ -165,11 +176,14 @@ def save_report(cfg, cols, roles, score, selected, weights, run):
     spec = cfg['event_weights']
     mask = roles == spec['evaluation_role']
     report, variants = evaluation(cfg, cols, mask, score[mask], selected[mask])
-    series = {**weights, **{f'evaluation/{name}': w for name,w in variants.items()}}
+    series = {k: w for k, w in weights.items() if k != 'selection'}
+    series.update({f'evaluation/{name}': w for name,w in variants.items()})
     if 'calibration' in weights and spec['evaluation_unit'] == 'event':
         role = 'calibrate' if 'files' in cfg['working_point'] else 'validation'
         ids = group_ids(cfg, cols, roles == role)
         series['calibration'] = constant_per_event(weights['calibration'], ids)
+    if 'calibration' in series:
+        series['calibration'] = _normalize(series['calibration'], spec['calibration'])
     summary = {}
     fig, ax = plt.subplots(figsize=(7, 4), layout='constrained')
     limits = min(w.min() for w in series.values()), max(w.max() for w in series.values())

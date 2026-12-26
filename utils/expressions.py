@@ -47,17 +47,24 @@ def extract_expression_variables(expr):
     return _expression(expr)[1]
 
 
-def evaluate_expression(expr, arrays):
+def evaluate_expression(expr, arrays, *, float_arithmetic=False):
     root, variables = _expression(expr)
     missing = variables - arrays.keys()
     if missing:
         raise ValueError(f'missing expression variables: {sorted(missing)}')
+    def number(node):
+        value = execute(node)
+        return np.asarray(value, dtype=float) if float_arithmetic else value
     def execute(node):
         if isinstance(node, ast.Name): return np.asarray(arrays[node.id])
         if isinstance(node, ast.Constant): return np.asarray(node.value)
-        if isinstance(node, ast.BinOp): return _BINARY[type(node.op)](execute(node.left), execute(node.right))
-        if isinstance(node, ast.UnaryOp): return _UNARY[type(node.op)](execute(node.operand))
-        if isinstance(node, ast.Call): return _FUNCTIONS[node.func.id](*(execute(x) for x in node.args))
+        if isinstance(node, ast.BinOp):
+            operand = execute if isinstance(node.op, (ast.BitAnd, ast.BitOr)) else number
+            return _BINARY[type(node.op)](operand(node.left), operand(node.right))
+        if isinstance(node, ast.UnaryOp):
+            operand = execute if isinstance(node.op, ast.Invert) else number
+            return _UNARY[type(node.op)](operand(node.operand))
+        if isinstance(node, ast.Call): return _FUNCTIONS[node.func.id](*(number(x) for x in node.args))
         left = execute(node.left)
         result = True
         for op, child in zip(node.ops, node.comparators):
