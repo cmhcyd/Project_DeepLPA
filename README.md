@@ -35,6 +35,9 @@ python examples/evaluate_cpu_demo.py demo-evaluation
 ```
 
 For your own data, use `python -m utils.evaluate --config evaluation.json`.
+Run `python examples/dalitz_probe_demo.py demo-dalitz` to detect a joint
+selection pattern invisible in both one-dimensional projections using a
+group-cross-fitted pass/fail classifier on mass-squared coordinates.
 See the [evaluation guide](docs/EVALUATION.md) for the input contract,
 operating points and statistical conventions.
 

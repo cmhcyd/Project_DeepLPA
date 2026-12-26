@@ -118,6 +118,29 @@ def _efficiency_map(title, summaries, definitions):
     return fig
 
 
+def _probe_figure(sample, rows):
+    fig, ax = plt.subplots(figsize=(10,max(3.5,1.8+.45*len(rows))),layout='constrained')
+    ax.axvline(.5,color='0.55',ls='--',lw=1)
+    labels = set()
+    for i,row in enumerate(rows):
+        for key,offset,color,label in [('mean_fold_auc',-.12,'#b36d26','Development fold mean'),
+                                       ('auc',.12,'#116779','Held-out ensemble')]:
+            value = row[key]
+            if value is not None:
+                ax.scatter(value,i+offset,color=color,label=label if label not in labels else None)
+                labels.add(label)
+                ax.annotate(f'{value:.3f}',(value,i+offset),xytext=(-8,0) if value>.9 else (8,0),
+                            textcoords='offset points',ha='right' if value>.9 else 'left',va='center',fontsize=8)
+        if row['reason']:
+            ax.text(.01,i+.12,row['reason'],fontsize=8,va='center')
+    ax.set(yticks=range(len(rows)),yticklabels=[r['selection']+' / '+r['category'] for r in rows],
+           xlim=(-.015,1.015),ylim=(len(rows)-.5,-.5),xlabel='Pass / fail AUC   |   dashed line: chance',
+           title=sample+'   /   Selection dependence on physics coordinates')
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc='upper center',bbox_to_anchor=(.5,-.18),ncol=2,frameon=False)
+    return fig
+
+
 def write_report(directory, report):
     """Write strict JSON, complete CSV tables, and grouped PDF/PNG summaries."""
     directory = Path(directory)
@@ -147,6 +170,19 @@ def write_report(directory, report):
     preview = next((key for key, pairs in groups.items() if not any(row['signed'] for row, _ in pairs)),
                    next(iter(groups)))
     with PdfPages(directory / 'report.pdf') as pdf:
+        if 'shape_probe' in report:
+            probe = report['shape_probe']
+            means = {(r['selection'],r['category']):r['mean_fold_auc'] for r in probe['development']}
+            table = []
+            for sample, results in probe['samples'].items():
+                entries = [dict(sample=sample,**r,mean_fold_auc=means[r['selection'],r['category']]) for r in results]
+                fig = _probe_figure(sample,entries)
+                pdf.savefig(fig)
+                if not table:
+                    fig.savefig(directory/'shape_probe.png',dpi=150)
+                plt.close(fig)
+                table.extend(entries)
+            _csv(directory/'shape_probe.csv',table,list(table[0]))
         for key, pairs in groups.items():
             fig = _figure(key, pairs)
             pdf.savefig(fig)

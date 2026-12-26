@@ -103,6 +103,49 @@ Cells without a positive denominator and signed variants carry no probability.
 The cell error is the paired event-cluster estimate; there is no simultaneous
 confidence band. Check cell counts before interpreting a large deviation.
 
+## Group-cross-fitted shape probe
+
+Run `python examples/dalitz_probe_demo.py demo-dalitz` for a synthetic
+three-body example with flat one-dimensional signal efficiencies and a
+checkerboard selection in the plane. To adapt it, define observables by
+`column` or a scalar `expr` and select the axes and decisions to probe:
+
+```json
+{
+  "observables": {
+    "s12": {"expr": "m12 ** 2", "bins": [0, 0.2, 0.4, 0.6, 0.8, 1]},
+    "s23": {"expr": "m23 ** 2", "bins": [0, 0.2, 0.4, 0.6, 0.8, 1]}
+  },
+  "joint_observables": {"Dalitz": ["s12", "s23"]},
+  "shape_probe": {"axes": ["s12", "s23"], "selections": ["baseline", "NN"], "folds": 4}
+}
+```
+
+The probe predicts **passing a frozen selection**, separately within signal
+and background. It does not predict the physical class. Use physics coordinates,
+not copies of the selection decision. The target, event keys and selected model
+score branches cannot be probe axes. Coordinates are unbinned: every finite
+point with positive nominal weight is used, even outside the plotted range.
+The probe covers the full sample, not individual regions or weight variations.
+
+Supply `development` and `group_by` even for fixed thresholds or cuts alone.
+Development files must include the requested coordinates and any branches
+needed for cumulative cuts through the last requested step. The seed shuffles
+distinct development event keys into balanced folds. Each 48-tree ExtraTrees
+classifier predicts its excluded fold; all candidates of an event stay together.
+The JSON records fold sizes and weighted AUCs. The arithmetic mean of fold
+AUCs describes the probe conditional on the locked thresholds, which may have
+been optimized on the entire development set. It is not a held-out estimate.
+
+All fits finish **before** evaluation files are opened. On each independent
+sample the probe averages fold probabilities before computing weighted AUC.
+An AUC near 0.5 does not establish independence; a high AUC indicates a
+predictable selection pattern, not a significance or an improved classifier.
+Missing pass/fail support yields null rather than an invented AUC. Negative
+nominal development weights are rejected; signed evaluation samples have no
+probe AUC. The optional `shape_probe.csv` and PDF compare the two estimates;
+`shape_probe.png` previews the first sample.
+
 ## Outputs
 
 - `report.json`: input fingerprints, configuration, locked working points,

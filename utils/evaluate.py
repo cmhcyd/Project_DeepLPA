@@ -8,7 +8,7 @@ import numpy as np
 import uproot
 
 from .event_weights import _vector, constant_per_event, group_ids, max_per_event
-from .expressions import evaluate_selection, extract_expression_variables, selection_variables
+from .expressions import evaluate_expression, evaluate_selection, extract_expression_variables, selection_variables
 from .weighted import compare_selections, evaluate_weights, joint_efficiency
 from .working_points import physics_metrics, scan_working_points
 
@@ -17,11 +17,30 @@ def _rule(value):
     return {'expr': value} if isinstance(value, str) else value
 
 
+def _sources(axis):
+    return {axis['column']} if 'column' in axis else extract_expression_variables(axis['expr'])
+
+
+def _axes(cfg, dev):
+    if not dev:
+        return cfg['observables']
+    return cfg['shape_probe']['axes'] if cfg['shape_probe'] else ()
+
+
+def _cut_rules(cfg, dev):
+    if not dev:
+        return cfg['cuts']
+    requested = cfg['shape_probe']['selections'] if cfg['shape_probe'] else ()
+    names = list(cfg['cuts'])
+    end = max((i+1 for i,k in enumerate(names) if k in requested), default=0)
+    return {k:cfg['cuts'][k] for k in names[:end]}
+
+
 def _config(config):
     defaults = dict(tree_name='Events', pos_class=1, cuts={}, models={}, weights={'nominal':'1'},
                     regions={}, strata=[], group_by=[], evaluation_unit='candidate',
                     development=[], bootstrap_reps=0, seed=0, expected_yields=None, observables={},
-                    joint_observables={})
+                    joint_observables={}, shape_probe=None)
     required = {'samples','target','run_dir'}
     if not isinstance(config, dict) or required-config.keys() or config.keys()-defaults.keys()-required:
         raise ValueError('unknown or missing evaluation keys')
@@ -40,8 +59,8 @@ def _config(config):
             raise ValueError(f'expected named {key}')
     if not cfg['samples'] or not (cfg['cuts'] or cfg['models']) or 'nominal' not in cfg['weights']:
         raise ValueError('need samples, a cut or model, and nominal weights')
-    if not isinstance(cfg['development'],list) or (cfg['development'] and not cfg['models']):
-        raise ValueError('development requires models and a file list')
+    if not isinstance(cfg['development'],list) or (cfg['development'] and not cfg['models'] and not cfg['shape_probe']):
+        raise ValueError('development requires models or shape_probe and a file list')
     if cfg['evaluation_unit'] not in ('event','candidate') or (not cfg['group_by'] and
             (cfg['development'] or cfg['evaluation_unit']=='event')):
         raise ValueError('development scans and event evaluation require group_by')
@@ -51,8 +70,9 @@ def _config(config):
     if len(set(names)) != len(names) or 'all' in cfg['regions'] or 'development' in cfg['samples']:
         raise ValueError('duplicate or reserved evaluation name')
     for item in cfg['observables'].values():
-        if not isinstance(item,dict) or set(item) != {'column','bins'} or not isinstance(item['column'],str):
-            raise ValueError('observables require column and bins')
+        if (not isinstance(item,dict) or set(item) not in ({'column','bins'},{'expr','bins'}) or
+                not isinstance(item.get('column',item.get('expr')),str) or not _sources(item)):
+            raise ValueError('observables require a column or expression and bins')
     for axes in cfg['joint_observables'].values():
         if (not isinstance(axes,list) or len(axes)<2 or
                 any(not isinstance(k,str) or k not in cfg['observables'] for k in axes) or
@@ -71,6 +91,22 @@ def _config(config):
     for rule in cfg['cuts'].values():
         if cfg['target'] in selection_variables(_rule(rule)):
             raise ValueError('cuts cannot depend on the target label')
+    probe = cfg['shape_probe']
+    if probe is not None:
+        if (not cfg['development'] or not isinstance(probe,dict) or set(probe)!={'axes','selections','folds'}
+                or type(probe['folds']) is not int or probe['folds']<2):
+            raise ValueError('shape_probe needs development, axes, selections and at least two folds')
+        for key,choices in [('axes',cfg['observables']),('selections',names[1:])]:
+            items = probe[key]
+            if (not isinstance(items,list) or not items or any(not isinstance(k,str) or k not in choices for k in items)
+                    or len(set(items))!=len(items)):
+                raise ValueError(f'invalid shape_probe {key}')
+        blocked = {cfg['target'],*cfg['group_by']}
+        for name in probe['selections']:
+            if name in cfg['models']:
+                blocked.update(extract_expression_variables(cfg['models'][name]['score']))
+        if any(_sources(cfg['observables'][key]) & blocked for key in probe['axes']):
+            raise ValueError('probe axes cannot use target, group keys or selected score inputs')
     return cfg
 
 
@@ -82,10 +118,13 @@ def _read(cfg, name, files, report, seen):
     fields = {cfg['target'], *cfg['group_by']}
     for expr in [*expressions.values(), *(m['score'] for m in cfg['models'].values())]:
         fields.update(extract_expression_variables(expr))
+    for key in _axes(cfg,dev):
+        fields.update(_sources(cfg['observables'][key]))
+    for rule in _cut_rules(cfg,dev).values():
+        fields.update(selection_variables(_rule(rule)))
     if not dev:
         fields.update(cfg['strata'])
-        fields.update(item['column'] for item in cfg['observables'].values())
-        for rule in (*cfg['cuts'].values(), *cfg['regions'].values()):
+        for rule in cfg['regions'].values():
             fields.update(selection_variables(_rule(rule)))
     parts = {key:[] for key in fields}
     for filename in files:
@@ -128,12 +167,14 @@ def _view(cfg, cols, mask, dev=False):
     scores = {k:_vector(m['score'],cols,mask) for k,m in cfg['models'].items()}
     cuts = {}
     observables = {}
-    if not dev:
-        observables = {name:cols[item['column']][mask] for name,item in cfg['observables'].items()}
-        passed = np.ones(len(ids),bool)
-        for name,rule in cfg['cuts'].items():
-            passed = passed & evaluate_selection(_rule(rule),cols)[mask]
-            cuts[name] = passed
+    for name in _axes(cfg,dev):
+        item = cfg['observables'][name]
+        values = cols[item['column']] if 'column' in item else evaluate_expression(item['expr'],cols,float_arithmetic=True)
+        observables[name] = values[mask]
+    passed = np.ones(len(ids),bool)
+    for name,rule in _cut_rules(cfg,dev).items():
+        passed = passed & evaluate_selection(_rule(rule),cols)[mask]
+        cuts[name] = passed
     if cfg['evaluation_unit']=='event':
         labels = constant_per_event(labels,ids)
         weights = {k:constant_per_event(w,ids) for k,w in weights.items()}
@@ -159,12 +200,19 @@ def _scopes(cfg, cols):
             yield name, keys==key
 
 
-def _record(report, sample, region, view, signed):
+def _decisions(points, scores, cuts):
+    return {**cuts, **{k:s>=points[k]['threshold'] for k,s in scores.items()}}
+
+
+def _record(report, sample, region, view, signed, probes):
     cfg, points = report['config'], report['working_points']
     signal, groups, weights, scores, cuts, observables = view
     every = np.ones(len(signal),bool)
     baseline = next(reversed(cuts.values()),every)
-    selected = {'preselection':every, **cuts, **{name:s>=points[name]['threshold'] for name,s in scores.items()}}
+    selected = {'preselection':every, **_decisions(points,scores,cuts)}
+    if probes and region=='all':
+        from .shape_probe import score_probes
+        report['shape_probe']['samples'][sample] = score_probes(cfg,view,selected,probes)
     expected = cfg['expected_yields'] if region=='all' else None
     previous = {}
     for name,mask in selected.items():
@@ -233,7 +281,8 @@ def run_evaluation(config):
     if cfg['development']:
         cols = _read(cfg,'development',cfg['development'],report,seen)
         development.update(zip(*(cols[k].tolist() for k in cfg['group_by'])))
-        signal,groups,weights,scores,_,_ = _view(cfg,cols,np.ones(len(cols[cfg['target']]),bool),dev=True)
+        view = _view(cfg,cols,np.ones(len(cols[cfg['target']]),bool),dev=True)
+        signal,groups,weights,scores,cuts,_ = view
     for name, model in cfg['models'].items():
         spec = model['working_point']
         if cfg['development']:
@@ -245,6 +294,11 @@ def run_evaluation(config):
                 raise ValueError('fixed working point requires a numeric threshold')
             point = dict(**spec,scan=dict(threshold=[],signal_efficiency=[],background_efficiency=[],value=[],background_neff=[]))
         report['working_points'][name] = point
+    probes = None
+    if cfg['shape_probe']:
+        from .shape_probe import fit_probes
+        probes,summary = fit_probes(cfg,view,_decisions(report['working_points'],scores,cuts))
+        report['shape_probe'] = dict(development=summary,samples={})
     for sample,files in cfg['samples'].items():
         cols = _read(cfg,sample,files,report,seen)
         if development and not development.isdisjoint(zip(*(cols[k].tolist() for k in cfg['group_by']))):
@@ -256,7 +310,7 @@ def run_evaluation(config):
             view = _view(cfg,cols,mask)
             if region=='all':
                 signed = {k for k,w in view[2].items() if np.any(w<0)}
-            _record(report,sample,region,view,signed)
+            _record(report,sample,region,view,signed,probes)
     out.mkdir(parents=True,exist_ok=False)
     write_report(out, report)
     return report
