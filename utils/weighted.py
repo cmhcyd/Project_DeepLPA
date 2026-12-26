@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 
-def compare_selections(values, bins, before, after, *, weights=None, event_keys=None):
+def compare_selections(values, bins, before, after, *, weights=None, event_keys=None, signed=False):
     """Fixed edges, last edge included. Gained/lost count event membership changes."""
     x, edges = np.asarray(values), np.asarray(bins, dtype=float)
     if x.ndim != 1 or edges.ndim != 1 or len(edges)<2 or not np.isfinite(edges).all() or not (np.diff(edges)>0).all():
@@ -41,16 +41,16 @@ def compare_selections(values, bins, before, after, *, weights=None, event_keys=
         joined = [(math.fsum(left.get(k,())), math.fsum(right.get(k,()))) for k in events]
         variance = math.fsum((v-u)**2 for u,v in joined)
         chosen = (index==j) & (a|b)
-        signed = bool((w[chosen]<0).any())
+        signed_bin = signed or bool((w[chosen]<0).any())
         nested = not (chosen & b & ~a).any()
         denominator = first['sumw']
         ratio = error = None
-        if denominator > 0 and not signed and nested:
+        if denominator > 0 and not signed_bin and nested:
             ratio = last['sumw']/denominator
             error = math.sqrt(math.fsum((v-ratio*u)**2 for u,v in joined))/denominator
         return dict(before=first, after=last, gained=totals({k:right[k] for k in gained}),
                     lost=totals({k:left[k] for k in lost}), delta=last['sumw']-denominator,
-                    paired_variance=variance, zero_denominator=denominator==0, signed=signed,
+                    paired_variance=variance, zero_denominator=denominator==0, signed=signed_bin,
                     nested=nested, retention=ratio, retention_error=error)
     n = len(edges)-1
     return dict(edges=edges.tolist(), bins=[pair(i) for i in range(n)],
@@ -65,7 +65,7 @@ def weighted_histogram(values, bins, *, weights=None, event_keys=None):
 
 
 def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_reps=0,
-                     seed=0, expected_yields=None):
+                     seed=0, expected_yields=None, baseline=None, signed_names=()):
     """Evaluate fixed candidate selections with event-clustered statistics.
 
     Histogram bins partition distinct scores into at most ten ordered groups.
@@ -127,7 +127,7 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
         return float(a / b) if b > 0 else None
 
     def metrics(totals):
-        sb, sa, bb, ba = totals
+        sb, sa, bb, ba = totals[:4]
         se, be = ratio(sa, sb), ratio(ba, bb)
         purity = ratio(sa, sa + ba)
         significance = None
@@ -139,11 +139,15 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
                     significance=significance)
 
     masks = (signal, signal & selected, ~signal, ~signal & selected)
+    if baseline is not None:
+        baseline = np.asarray(baseline)
+        if baseline.dtype != bool or baseline.shape != signal.shape:
+            raise ValueError('baseline must be an aligned boolean selection')
     distinct = np.unique(scores)
     score_groups = np.array_split(distinct, min(10, len(distinct))) if n else []
     reports, event_totals = {}, {}
     for name, w in vectors.items():
-        signed = bool((w < 0).any())
+        signed = name in signed_names or bool((w < 0).any())
         contributions = [] if bootstrap_reps else None
         totals = [stats(w, mask, contributions) for mask in masks]
         report = dict(signed=signed, yields={
@@ -151,6 +155,10 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
             'background': {'before': totals[2], 'after': totals[3]}},
             histogram=[], roc=None, auc=None, signal_efficiency=None,
             background_efficiency=None, purity=None, significance=None, bootstrap=None)
+        if baseline is not None:
+            delta = w * (selected.astype(int) - baseline.astype(int))
+            report['delta'] = {key: stats(delta, mask, contributions)
+                               for key, mask in [('signal', signal), ('background', ~signal)]}
         for values in score_groups:
             in_bin = (scores >= values[0]) & (scores <= values[-1])
             report['histogram'].append(dict(score_min=float(values[0]), score_max=float(values[-1]),
@@ -180,7 +188,8 @@ def evaluate_weights(signal, scores, selected, weights, groups, *, bootstrap_rep
                     totals = [math.fsum(counts * column) for column in events.T]
                 else:
                     totals = counts @ events
-                row = dict(zip(('signal_before', 'signal_after', 'background_before', 'background_after'), totals))
+                row = dict(zip(('signal_before', 'signal_after', 'background_before', 'background_after',
+                                'delta_signal', 'delta_background'), totals))
                 if not reports[name]['signed']:
                     row.update(metrics(totals))
                 samples[name].append(row)

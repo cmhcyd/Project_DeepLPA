@@ -23,6 +23,21 @@ Uproot reads/writes ROOT files without requiring a C++ ROOT installation.
 The writer explicitly produces TTrees, including when using Uproot 5.7+.
 Models and losses are selected by their Python class paths and JSON arguments.
 
+## Standalone physics evaluation
+
+Compare precomputed ROOT scores with traditional cuts without a checkpoint,
+training directory or PyTorch. Use Python 3.11+ with NumPy, Uproot,
+scikit-learn and Matplotlib. The demo generates separate development and
+evaluation trees, locks two thresholds and writes a complete report:
+
+```bash
+python examples/evaluate_cpu_demo.py demo-evaluation
+```
+
+For your own data, use `python -m utils.evaluate --config evaluation.json`.
+See the [evaluation guide](docs/EVALUATION.md) for the input contract,
+operating points and statistical conventions.
+
 ## Supervised and CWoLa workflows
 
 Run either CPU demo from the project root without supplying data:

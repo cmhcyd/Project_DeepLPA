@@ -2,7 +2,6 @@
 import json
 
 import numpy as np
-import torch
 
 from .expressions import evaluate_expression, extract_expression_variables
 from .weighted import evaluate_weights
@@ -128,6 +127,7 @@ def fit_weights(cfg, cols, roles):
 
 
 def classification_loss(criterion, logits, labels, weights):
+    import torch
     losses = criterion(logits, labels)
     if losses.shape != labels.shape:
         raise ValueError('event weights require one unreduced loss per candidate')

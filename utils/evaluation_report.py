@@ -1,0 +1,128 @@
+"""Write a self-contained evaluation report without importing training code."""
+import csv
+import json
+import math
+import textwrap
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+
+
+def _number(value):
+    return '--' if value is None else f'{value:.3g}'
+
+
+def _csv(path, rows, columns):
+    with path.open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _figure(key, pairs):
+    signed = any(row['signed'] for row, _ in pairs)
+    # Grow the page rather than compressing or silently dropping selections.
+    labels = [textwrap.fill(str(row['selection']), width=30, break_long_words=True)
+              for row, _ in pairs]
+    lines = sum(label.count('\n') + 1 for label in labels)
+    height = max(6.5, 3.6 + lines * .37)
+    fig = plt.figure(figsize=(11.7, height), layout='constrained')
+    grid = fig.add_gridspec(1, 2, width_ratios=(1, 1.4))
+    ax, table_ax = fig.add_subplot(grid[0]), fig.add_subplot(grid[1])
+    fig.suptitle(' / '.join(map(str, key)), fontsize=14, fontweight='bold')
+    table_ax.axis('off')
+    if signed:
+        indices = range(1,len(pairs)+1)
+        for category,offset,color in [('signal',-.18,'#166b82'),('background',.18,'#c67032')]:
+            ax.barh([i+offset for i in indices], [r[category+'_after'] for r,_ in pairs],
+                    height=.34,label=category.capitalize(),color=color)
+        ax.set(yticks=list(indices), xlabel='Weighted yield', title='Signed weights by selection')
+        ax.invert_yaxis()
+        ax.grid(axis='x',alpha=.15)
+        ax.legend(frameon=False)
+    else:
+        ax.plot([0, 1], [0, 1], color='0.8', linestyle='--', linewidth=.8)
+        for index, (row, detail) in enumerate(pairs, 1):
+            roc = detail.get('roc') if row['kind'] == 'model' else None
+            if roc is not None:
+                line, = ax.plot(roc['fpr'], roc['tpr'], linewidth=1.5, label=f'{index}. {row["selection"]}')
+                if row['background_efficiency'] is not None and row['signal_efficiency'] is not None:
+                    ax.scatter(row['background_efficiency'], row['signal_efficiency'],
+                               color=line.get_color(), s=30, zorder=3)
+                    ax.annotate(str(index), (row['background_efficiency'], row['signal_efficiency']),
+                                xytext=(3, 3), textcoords='offset points', fontsize=7)
+            elif row['kind'] != 'preselection' and row['background_efficiency'] is not None and row['signal_efficiency'] is not None:
+                ax.scatter(row['background_efficiency'], row['signal_efficiency'],
+                           marker='x', s=35, color='#a34836')
+                ax.annotate(str(index), (row['background_efficiency'], row['signal_efficiency']),
+                            xytext=(3, 3), textcoords='offset points', fontsize=7)
+        ax.set(xlabel='Background efficiency', ylabel='Signal efficiency',
+               xlim=(0, 1.02), ylim=(0, 1.02), title='Selection performance')
+        ax.grid(alpha=.15)
+        if 0 < len(ax.get_legend_handles_labels()[0]) <= 6:
+            ax.legend(loc='lower right', fontsize=8, frameon=False)
+    cells = []
+    for index, ((row, _), label) in enumerate(zip(pairs, labels), 1):
+        cells.append([f'{index}. {label}',
+                      f"{_number(row['signal_after'])} ± {_number(math.sqrt(row['signal_sumw2']))}",
+                      f"{_number(row['background_after'])} ± {_number(math.sqrt(row['background_sumw2']))}"])
+        if not signed:
+            cells[-1].append(_number(row['auc']) if row['kind'] == 'model' else '--')
+    headers = ['Selection', 'Signal yield', 'Background yield'] + ([] if signed else ['AUC'])
+    widths = [.44, .28, .28] if signed else [.38, .25, .25, .12]
+    if not cells:
+        table_ax.text(.5, .5, 'No selections', ha='center', va='center')
+        return fig
+    table = table_ax.table(cellText=cells, colLabels=headers,
+                           cellLoc='left', colLoc='left', loc='center', colWidths=widths)
+    table.auto_set_font_size(False)
+    table.set_fontsize(8)
+    table.scale(1, 1.5)
+    for (row_index, _), cell in table.get_celld().items():
+        cell.set_edgecolor('white')
+        if row_index == 0:
+            cell.set_facecolor('#dce7ed')
+            cell.set_text_props(weight='bold')
+        elif row_index % 2 == 0:
+            cell.set_facecolor('#f2f5f6')
+        if row_index:
+            cell.set_height(cell.get_height() * (labels[row_index - 1].count('\n') + 1))
+    table_ax.set_title('Selected sample weights ± statistical uncertainty', fontsize=10, pad=12)
+    return fig
+
+
+def write_report(directory, report):
+    """Write strict JSON, complete CSV tables, and grouped PDF/PNG summaries."""
+    directory = Path(directory)
+    encoded = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + '\n'
+    rows, details = report['rows'], report['details']
+    if len(rows) != len(details):
+        raise ValueError('rows and details must correspond one-to-one')
+    (directory / 'report.json').write_text(encoded, encoding='utf-8')
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    _csv(directory / 'cutflow.csv', rows, columns)
+    scans = []
+    for model, point in report['working_points'].items():
+        scan = point['scan']
+        keys = ('threshold', 'signal_efficiency', 'background_efficiency', 'value')
+        if len({len(scan[key]) for key in keys}) != 1:
+            raise ValueError(f'inconsistent scan lengths for {model}')
+        scans.extend(dict(model=model, objective=point['objective'], **dict(zip(keys, values)))
+                     for values in zip(*(scan[key] for key in keys)))
+    _csv(directory / 'scan.csv', scans,
+         ['model', 'objective', 'threshold', 'signal_efficiency', 'background_efficiency', 'value'])
+    groups = {}
+    for row, detail in zip(rows, details):
+        groups.setdefault(tuple(row[key] for key in ('sample', 'region', 'weight')), []).append((row, detail))
+    if not groups:
+        groups[('No evaluation rows', '', '')] = []
+    preview = next((key for key, pairs in groups.items() if not any(row['signed'] for row, _ in pairs)),
+                   next(iter(groups)))
+    with PdfPages(directory / 'report.pdf') as pdf:
+        for key, pairs in groups.items():
+            fig = _figure(key, pairs)
+            pdf.savefig(fig)
+            if key == preview:
+                fig.savefig(directory / 'report.png', dpi=150)
+            plt.close(fig)
